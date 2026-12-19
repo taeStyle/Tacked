@@ -9,11 +9,17 @@ struct Frozen {
     let screen: NSScreen
     let displayID: CGDirectDisplayID
     let bounds: CGRect       // 이 화면의 전역 좌표(왼쪽 위 기준, 포인트)
-    let image: CGImage       // 이 화면 전체를 픽셀로 찍은 그림
-    var scale: CGFloat { CGFloat(image.width) / bounds.width }
+    let image: CGImage?      // 이 화면 전체를 픽셀로 찍은 그림. 화면을 멈추지 않고 고를 때는 nil
+    let scale: CGFloat
+
+    init(screen: NSScreen, displayID: CGDirectDisplayID, bounds: CGRect, image: CGImage?) {
+        self.screen = screen; self.displayID = displayID; self.bounds = bounds; self.image = image
+        scale = image.map { CGFloat($0.width) / bounds.width } ?? screen.backingScaleFactor
+    }
 
     /// 화면 안의 사각형(전역 좌표)을 얼린 그림에서 잘라 낸다.
     func crop(_ rect: CGRect) -> CGImage? {
+        guard let image else { return nil }
         let r = rect.intersection(bounds)
         guard !r.isNull, r.width >= 1, r.height >= 1 else { return nil }
         let px = CGRect(x: (r.minX - bounds.minX) * scale, y: (r.minY - bounds.minY) * scale,
@@ -58,6 +64,34 @@ enum Capture {
             out.append(Frozen(screen: s, displayID: id, bounds: CGDisplayBounds(id), image: img))
         }
         return out
+    }
+
+    /// 화면을 멈추지 않고 고를 때: 그림 없이 화면 정보만.
+    static func live(_ screens: [NSScreen]) -> [Frozen] {
+        screens.map { s in let id = displayID(s); return Frozen(screen: s, displayID: id, bounds: CGDisplayBounds(id), image: nil) }
+    }
+
+    /// 돋보기용 필터(화면마다 하나, 우리 앱 창은 빼고).
+    static func filters() async -> [CGDirectDisplayID: SCContentFilter] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return [:] }
+        let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        var out: [CGDirectDisplayID: SCContentFilter] = [:]
+        for d in content.displays { out[d.displayID] = SCContentFilter(display: d, excludingApplications: mine, exceptingWindows: []) }
+        return out
+    }
+
+    /// 돋보기에 보일 작은 조각: 점 g(전역 좌표)를 가운데로 n×n 픽셀.
+    static let loupePixels = 31
+    static func loupe(_ f: Frozen, at g: CGPoint, filter: SCContentFilter) async throws -> CGImage {
+        let side = CGFloat(loupePixels) / f.scale
+        var o = CGPoint(x: g.x - f.bounds.minX - side / 2, y: g.y - f.bounds.minY - side / 2)
+        o.x = min(max(o.x, 0), f.bounds.width - side); o.y = min(max(o.y, 0), f.bounds.height - side)
+        let c = SCStreamConfiguration()
+        c.sourceRect = CGRect(origin: o, size: CGSize(width: side, height: side))
+        c.width = loupePixels; c.height = loupePixels
+        c.captureResolution = .best
+        c.showsCursor = false
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c)
     }
 
     /// 지금 화면에 보이는 보통 창들. 앞에 있는 창부터.
@@ -125,6 +159,11 @@ enum Output {
         get { UserDefaults.standard.string(forKey: "format").flatMap(ImageFormat.init) ?? .png }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "format") }
     }
+    /// 고르는 동안 화면을 멈출지. 끄면(기본) 영상도 계속 움직이고, 손을 뗀 순간을 찍는다.
+    static var freezeScreen: Bool {
+        get { UserDefaults.standard.object(forKey: "freeze") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "freeze") }
+    }
     /// 기본은 데스크탑(macOS 기본 캡처와 같은 곳).
     static var folder: URL {
         get { testFolder ?? UserDefaults.standard.url(forKey: "folder") ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0] }
@@ -189,8 +228,11 @@ final class OverlayPanel: NSPanel {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        isOpaque = true
+        isOpaque = false
+        backgroundColor = .clear
         hasShadow = false
+        // 투명한 곳도 클릭을 뒤 앱으로 넘기지 않고 직접 받는다
+        ignoresMouseEvents = false
         acceptsMouseMovedEvents = true
         isReleasedWhenClosed = false
     }
@@ -211,6 +253,11 @@ final class Overlay {
     var isEditing: Bool { editing != nil || recordUI != nil }
     /// 녹화(⌥W)로 열었으면: 영역을 고른 뒤 녹화 막대를 띄운다.
     var recordMode = false
+    /// 화면을 멈추지 않을 때 돋보기가 쓰는 필터와 갱신 상태
+    var loupeFilters: [CGDirectDisplayID: SCContentFilter] = [:]
+    private var loupeBusy = false
+    private var loupeWanted: OverlayView?
+    private var loupeTimer: Timer?
     private var recordUI: (view: OverlayView, shown: NSView, bar: RecordBar, rect: CGRect)?
     /// 텍스트 추출 단축키로 열었으면: 고르자마자 글자를 읽어 복사한다(툴바 없이).
     var ocrOnly = false
@@ -226,8 +273,10 @@ final class Overlay {
         let wins = Capture.windows()
         Task { @MainActor in
             do {
-                let f = try await Capture.freeze(NSScreen.screens)
+                let frozen = Output.freezeScreen && !record
+                let f = frozen ? try await Capture.freeze(NSScreen.screens) : Capture.live(NSScreen.screens)
                 let o = Overlay(frozen: f, windows: wins, onDone: onDone)
+                if record { o.loupeFilters = await Capture.filters() }
                 o.ocrOnly = ocr
                 o.recordMode = record
                 current = o
@@ -258,14 +307,45 @@ final class Overlay {
         // 마우스가 있는 화면의 창이 키보드(Esc, D)를 받는다
         let mouse = NSEvent.mouseLocation
         (panels.first { $0.frame.contains(mouse) } ?? panels.first)?.makeKey()
+        HotKeys.shared.onEscape = { [weak self] in self?.escape() }
+        HotKeys.shared.grabEscape()
         NSCursor.crosshair.push(); cursorPushed = true
         for v in views { v.refreshHover() }
+        // 화면이 계속 움직이니 돋보기도 1초에 15번 새로 찍는다
+        if recordMode, !loupeFilters.isEmpty {
+            loupeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshLoupe() }
+            }
+        }
+    }
+
+    /// 마우스가 있는 화면의 돋보기 조각을 새로 찍는다. 한 번에 하나씩만.
+    func refreshLoupe(_ v: OverlayView? = nil) {
+        guard recordMode, !isEditing, !loupeFilters.isEmpty else { return }
+        let target = v ?? views.first { $0.mouseHere }
+        guard let target else { return }
+        loupeWanted = target
+        guard !loupeBusy else { return }
+        loupeBusy = true
+        Task { @MainActor in
+            while let t = loupeWanted, !isEditing, Overlay.current === self {
+                loupeWanted = nil
+                guard let m = t.mouse, let f = loupeFilters[t.frozen.displayID] else { continue }
+                if let img = try? await Capture.loupe(t.frozen, at: m, filter: f) {
+                    t.loupe = (img, m)
+                    t.needsDisplay = true
+                }
+            }
+            loupeBusy = false
+        }
     }
 
     /// 창을 모두 닫고 결과를 넘긴다.
     func finish(_ img: CGImage?, scale: CGFloat, _ msg: String? = nil) {
         if cursorPushed { NSCursor.pop(); cursorPushed = false }
         editing = nil; recordUI = nil
+        loupeTimer?.invalidate(); loupeTimer = nil
+        HotKeys.shared.releaseEscape()
         for p in panels { p.orderOut(nil) }
         panels = []; views = []
         Overlay.current = nil
@@ -274,16 +354,38 @@ final class Overlay {
 
     func cancel() { finish(nil, scale: 1) }
 
+    /// Esc: 글자를 입력하던 중이면 그 글자만 지우고, 아니면 취소한다.
+    func escape() {
+        if let e = editing?.editor, e.isEditingText { e.undo() } else { cancel() }
+    }
+
     /// 전역 좌표의 영역을 그 영역이 가장 많이 걸친 화면의 얼린 그림에서 잘라 낸다.
     func finishArea(_ rect: CGRect) {
-        guard let f = frozen.max(by: { area($0.bounds.intersection(rect)) < area($1.bounds.intersection(rect)) }),
-              let img = f.crop(rect) else { cancel(); return }
+        guard let f = frozen.max(by: { area($0.bounds.intersection(rect)) < area($1.bounds.intersection(rect)) }) else { cancel(); return }
         let r = rect.intersection(f.bounds)
         Capture.lastRect = r
-        present(img, scale: f.scale, rect: r)
+        if recordMode { showRecordBar(nil, scale: f.scale, rect: r); return }
+        if f.image != nil {
+            guard let img = f.crop(r) else { cancel(); return }
+            present(img, scale: f.scale, rect: r)
+            return
+        }
+        // 화면을 멈추지 않았으면 지금 이 순간을 찍는다(우리 창은 빼고 찍혀서 어두운 막은 안 나온다)
+        guard !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                guard let now = try await Capture.freeze([f.screen]).first, let img = now.crop(r) else { cancel(); return }
+                present(img, scale: now.scale, rect: r)
+            } catch {
+                finish(nil, scale: 1, T("화면을 찍지 못했어요: ", "Couldn't capture the screen: ") + error.localizedDescription)
+            }
+        }
     }
 
     func finishWindow(_ w: PickWindow, scale: CGFloat) {
+        if recordMode { finishArea(w.frame); return }
         guard !busy else { return }
         busy = true
         Task { @MainActor in
@@ -369,15 +471,15 @@ final class Overlay {
     }
 
     /// 녹화할 영역을 밝게 보여 주고 그 옆에 녹화 막대를 띄운다.
-    private func showRecordBar(_ img: CGImage, scale: CGFloat, rect: CGRect) {
+    private func showRecordBar(_ img: CGImage?, scale: CGFloat, rect: CGRect) {
         guard let v = views.max(by: { area($0.frozen.bounds.intersection(rect)) < area($1.frozen.bounds.intersection(rect)) }) else { cancel(); return }
         let r = rect.intersection(v.frozen.bounds)
         if cursorPushed { NSCursor.pop(); cursorPushed = false }
         let local = r.offsetBy(dx: -v.frozen.bounds.minX, dy: -v.frozen.bounds.minY)
         let shown = NSView(frame: local)
         shown.wantsLayer = true
-        shown.layer?.contents = v.frozen.crop(r) ?? img
-        shown.layer?.contentsGravity = .resize
+        // 녹화할 자리는 구멍을 뚫어 실제 화면이 그대로 움직여 보이게 한다
+        v.hole = local
         shown.layer?.borderColor = NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1).cgColor
         shown.layer?.borderWidth = 2
         let bar = RecordBar(onStart: { [weak self] in self?.startRecording() }, onClose: { [weak self] in self?.cancel() })
@@ -399,7 +501,7 @@ final class Overlay {
 
     /// 아직 주석이 없으면 다시 고르기로 돌아간다.
     func reselect() {
-        if let u = recordUI { u.shown.removeFromSuperview(); u.bar.removeFromSuperview(); recordUI = nil }
+        if let u = recordUI { u.shown.removeFromSuperview(); u.bar.removeFromSuperview(); u.view.hole = nil; recordUI = nil }
         guard let e = editing else {
             NSCursor.crosshair.push(); cursorPushed = true
             for v in views { v.refreshHover() }
@@ -438,6 +540,18 @@ final class Overlay {
         default: return false
         }
         return true
+    }
+
+    func demoLoupe(to folder: URL) {
+        guard let v = views.first(where: { $0.mouseHere }), let m = v.mouse else { print("demo: no mouse"); return }
+        let p = CGPoint(x: m.x - v.frozen.bounds.minX, y: m.y - v.frozen.bounds.minY)
+        let area = CGRect(x: p.x - 200, y: p.y - 200, width: 400, height: 420).intersection(v.bounds)
+        v.display()
+        if let rep = v.bitmapImageRepForCachingDisplay(in: area) {
+            v.cacheDisplay(in: area, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("loupe.png"))
+        }
+        print("demo: loupe \(v.loupe != nil)"); fflush(stdout)
     }
 
     /// 확인용(-demo-edit): 편집 화면에 주석을 하나씩 달고 화면과 결과 그림을 파일로 남긴다.
@@ -486,7 +600,12 @@ final class OverlayView: NSView {
     private var start: CGPoint?       // 전역 좌표
     private var current: CGPoint?     // 전역 좌표
     private var hover: PickWindow?
-    private var mouse: CGPoint?       // 전역 좌표
+    private(set) var mouse: CGPoint?  // 전역 좌표
+    /// 돋보기 조각과 그것을 찍은 자리(화면을 멈추지 않을 때)
+    var loupe: (image: CGImage, at: CGPoint)?
+    /// 녹화할 자리: 어둡게 덮지 않고 비워 둔다
+    var hole: CGRect? { didSet { needsDisplay = true } }
+    var mouseHere: Bool { mouse.map { frozen.bounds.contains($0) } ?? false }
 
     init(frame: CGRect, frozen: Frozen, overlay: Overlay) {
         self.frozen = frozen; self.overlay = overlay
@@ -527,6 +646,7 @@ final class OverlayView: NSView {
         guard start == nil, !overlay.isEditing else { return }
         refreshHover()
         overlay.redrawAll()
+        if mouseHere { overlay.refreshLoupe(self) }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -544,7 +664,9 @@ final class OverlayView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard start != nil else { return }
         current = global(convert(event.locationInWindow, from: nil))
+        mouse = current
         needsDisplay = true
+        overlay.refreshLoupe(self)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -588,12 +710,15 @@ final class OverlayView: NSView {
             ctx.translateBy(x: 0, y: bounds.height)
             ctx.scaleBy(x: 1, y: -1)
             ctx.interpolationQuality = .none
-            ctx.draw(frozen.image, in: bounds)
+            if let img = frozen.image { ctx.draw(img, in: bounds) }
             ctx.restoreGState()
         }
         drawImage(clip: nil)
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.35).cgColor)
         ctx.fill(bounds)
+        // 비워 둔 자리도 아주 옅게 칠해 둔다. 완전히 투명하면 macOS 가 클릭을 뒤 앱으로 넘긴다
+        let faint = NSColor.black.withAlphaComponent(0.01).cgColor
+        if let h = hole { ctx.clear(h); ctx.setFillColor(faint); ctx.fill(h) }
         if overlay.isEditing { return }   // 편집 영역은 EditorView 가 그린다
 
         let accent = NSColor(red: 0.76, green: 0.34, blue: 0.05, alpha: 1).cgColor
@@ -601,7 +726,7 @@ final class OverlayView: NSView {
         if let s = selection, start != nil, s.width >= 4 || s.height >= 4 { lit = local(s) }
         else if start == nil, let h = hover { lit = local(h.frame).intersection(bounds) }
         if let r = lit, !r.isNull {
-            drawImage(clip: flip(r))
+            if frozen.image != nil { drawImage(clip: flip(r)) } else { ctx.clear(r); ctx.setFillColor(faint); ctx.fill(r) }
             ctx.setStrokeColor(accent)
             ctx.setLineWidth(2)
             ctx.stroke(r.insetBy(dx: -1, dy: -1))
@@ -613,6 +738,56 @@ final class OverlayView: NSView {
                          "Drag: area · Click: window · Space: full screen · D: last area · Esc: cancel")
             label(hint, near: CGRect(x: bounds.midX, y: 24, width: 0, height: 0), ctx: ctx, center: true)
         }
+        drawLoupe(ctx)
+    }
+
+    /// 커서 옆 돋보기: 커서 둘레를 픽셀 단위로 크게 보여 주고 가운데 픽셀에 네모를 친다.
+    private func drawLoupe(_ ctx: CGContext) {
+        // 돋보기는 녹화 영역을 고를 때만 띄운다
+        guard overlay.recordMode, let m = mouse, mouseHere else { return }
+        let n = Capture.loupePixels
+        var piece: CGImage?
+        if frozen.image != nil {
+            let side = CGFloat(n) / frozen.scale
+            piece = frozen.crop(CGRect(x: m.x - side / 2, y: m.y - side / 2, width: side, height: side))
+        } else if let l = loupe, hypot(l.at.x - m.x, l.at.y - m.y) < 40 {
+            piece = l.image
+        }
+        guard let img = piece else { return }
+        let size: CGFloat = 126
+        let p = CGPoint(x: m.x - frozen.bounds.minX, y: m.y - frozen.bounds.minY)
+        var box = CGRect(x: p.x + 24, y: p.y + 24, width: size, height: size)
+        if box.maxX > bounds.maxX - 4 { box.origin.x = p.x - 24 - size }
+        if box.maxY > bounds.maxY - 34 { box.origin.y = p.y - 24 - size - 26 }
+        ctx.saveGState()
+        let path = CGPath(roundedRect: box, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        ctx.addPath(path); ctx.clip()
+        ctx.setFillColor(NSColor.black.cgColor); ctx.fill(box)
+        let cell = size / CGFloat(n)
+        let drawRect = CGRect(x: box.minX, y: box.minY, width: CGFloat(img.width) * cell, height: CGFloat(img.height) * cell)
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: drawRect.minY + drawRect.maxY); ctx.scaleBy(x: 1, y: -1)
+        ctx.interpolationQuality = .none
+        ctx.draw(img, in: drawRect)
+        ctx.restoreGState()
+        // 가운데 십자선과 가운데 픽셀
+        let mid = CGPoint(x: box.minX + CGFloat(n / 2) * cell, y: box.minY + CGFloat(n / 2) * cell)
+        ctx.setFillColor(NSColor(srgbRed: 0.2, green: 0.6, blue: 1, alpha: 0.35).cgColor)
+        ctx.fill(CGRect(x: box.minX, y: mid.y, width: size, height: cell))
+        ctx.fill(CGRect(x: mid.x, y: box.minY, width: cell, height: size))
+        ctx.setStrokeColor(NSColor.white.cgColor); ctx.setLineWidth(1.5)
+        ctx.stroke(CGRect(x: mid.x, y: mid.y, width: cell, height: cell).insetBy(dx: -0.75, dy: -0.75))
+        ctx.restoreGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.8).cgColor); ctx.setLineWidth(1.5)
+        ctx.addPath(path); ctx.strokePath()
+        // 아래에 좌표(이 화면 기준 포인트)
+        let t = NSAttributedString(string: "\(Int(p.x)), \(Int(p.y))", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white])
+        let ts = t.size()
+        let lb = CGRect(x: box.midX - ts.width / 2 - 7, y: box.maxY + 5, width: ts.width + 14, height: ts.height + 4)
+        NSColor.black.withAlphaComponent(0.7).setFill()
+        NSBezierPath(roundedRect: lb, xRadius: 5, yRadius: 5).fill()
+        t.draw(at: CGPoint(x: lb.minX + 7, y: lb.minY + 2))
     }
 
     /// 뒤집힌 좌표의 사각형을 그림 그리기용(뒤집기 전) 좌표로. clip 은 뒤집기 전 좌표에 건다.

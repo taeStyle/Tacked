@@ -52,21 +52,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menu: NSMenu!
 
     /// 녹화 중에는 메뉴 막대 아이콘이 빨간 정지 버튼과 경과 시간이 되고, 누르면 멈춘다.
-    private func showRecording(_ t: TimeInterval?) {
+    private var recView: NSStackView?
+    private var pauseIcon: NSImageView?
+    private var stopIcon: NSImageView?
+    private var timeLabel: NSTextField?
+
+    /// 녹화 중에는 메뉴 막대 아이콘 하나 안에 [일시정지] [■ 경과 시간]을 그린다.
+    /// 메뉴 막대 아이콘은 안의 버튼이 클릭을 받지 못하고 아이콘 전체가 받으므로, 누른 자리로 어느 쪽인지 가린다.
+    private func showRecording(_ t: TimeInterval?, paused: Bool) {
         guard let b = item.button else { return }
         if let t {
-            let img = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: T("녹화 멈추기", "Stop recording"))
-            img?.isTemplate = false
-            b.image = img?.withSymbolConfiguration(.init(paletteColors: [.white, NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)]))
-            b.imagePosition = .imageLeading
-            b.title = " " + Recorder.clock(t)
-            b.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            item.length = NSStatusItem.variableLength
-            item.menu = nil
-            b.target = self
-            b.action = #selector(stopRecording)
-            b.toolTip = T("녹화 멈추기", "Stop recording")
+            if recView == nil {
+                let pause = NSImageView(), stop = NSImageView()
+                let time = NSTextField(labelWithString: "")
+                time.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                let sv = NSStackView(views: [pause, stop, time])
+                sv.spacing = 5
+                b.image = nil; b.title = ""
+                b.addSubview(sv)
+                // 누르면 일시정지·멈추기 메뉴가 뜬다(메뉴 막대 관리 앱을 거쳐도 그대로 된다)
+                b.action = nil
+                b.toolTip = T("눌러서 일시정지하거나 멈춰요", "Click to pause or stop")
+                recView = sv; pauseIcon = pause; stopIcon = stop; timeLabel = time
+            }
+            let name = paused ? "play.circle.fill" : "pause.circle.fill"
+            let pimg = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
+            pimg?.isTemplate = true
+            pauseIcon?.image = pimg
+            pauseIcon?.contentTintColor = .labelColor
+            stopIcon?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+                    .applying(.init(paletteColors: [.white, NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)])))
+            timeLabel?.stringValue = Recorder.clock(t) + (paused ? T(" 일시정지", " paused") : "")
+            timeLabel?.textColor = paused ? .systemYellow : .labelColor
+            if let sv = recView {
+                let size = sv.fittingSize
+                let h = NSStatusBar.system.thickness
+                item.length = size.width + 8
+                sv.frame = CGRect(x: 4, y: (h - size.height) / 2, width: size.width, height: size.height)
+            }
         } else {
+            recView?.removeFromSuperview()
+            recView = nil; pauseIcon = nil; stopIcon = nil; timeLabel = nil
             let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: appName)
             img?.isTemplate = true
             b.image = img
@@ -74,13 +102,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             b.toolTip = nil
             b.action = nil
             item.length = NSStatusItem.squareLength
-            item.menu = menu
         }
     }
 
-    @objc private func stopRecording() { Recorder.current?.stop() }
+    @objc private func stopRecording() { print("menu stop"); Recorder.current?.stop() }
+    @objc private func togglePause() { Recorder.current?.togglePause() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Finder 나 open 으로 켜면 출력이 사라지니, 문제를 볼 수 있게 ~/Library/Logs/Tacked.log 에 남긴다
+        if isatty(1) == 0 {
+            let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Tacked.log").path
+            freopen(log, "a", stdout)
+            print("--- launch \(Date())")
+        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: appName)
         img?.isTemplate = true
@@ -89,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         self.menu = menu
-        Recorder.onState = { [weak self] t in self?.showRecording(t) }
+        Recorder.onState = { [weak self] t, paused in self?.showRecording(t, paused: paused) }
 
         HotKeys.shared.onPress = { [weak self] a in self?.run(a) }
         HotKeys.shared.registerAll()
@@ -114,8 +148,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let id = Capture.displayID(sc)
             let b = CGDisplayBounds(id)
             Recorder.begin(rect: CGRect(x: b.midX - 400, y: b.midY - 250, width: 800, height: 500), displayID: id, scale: sc.backingScaleFactor)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8.5) { Recorder.current?.stop() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 14) { NSApp.terminate(nil) }
+            // 7초에 일시정지, 9초에 이어서, 12초에 멈춘다
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { Recorder.current?.demoClickPause() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9) { Recorder.current?.togglePause() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { Recorder.current?.stop() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { NSApp.terminate(nil) }
+        }
+        // 확인용: TACKED_OUT=폴더 … -demo-loupe → 고르는 화면을 열고 커서 둘레를 loupe.png 로 남긴다
+        if CommandLine.arguments.contains("-demo-loupe"), let out = Output.testFolder {
+            Overlay.start { _, _, _ in }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                Overlay.current?.demoLoupe(to: out)
+                Overlay.current?.cancel(); NSApp.terminate(nil)
+            }
         }
         if CommandLine.arguments.contains("-press"), let a = CommandLine.arguments.last.flatMap(Action.init) { run(a) }
     }
@@ -128,6 +173,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if let r = Recorder.current {
+            let p = NSMenuItem(title: r.paused ? T("▶ 이어서 녹화", "▶ Resume Recording") : T("⏸ 일시정지", "⏸ Pause Recording"),
+                               action: #selector(togglePause), keyEquivalent: "")
+            p.target = self
+            menu.addItem(p)
+            let s = NSMenuItem(title: T("■ 녹화 멈추고 저장", "■ Stop and Save"), action: #selector(stopRecording), keyEquivalent: "")
+            s.target = self
+            menu.addItem(s)
+            return
+        }
         for a in [Action.capture, .fullScreen, .delayed, .ocr, .record] {
             let i = NSMenuItem(title: a.name, action: #selector(menuAction(_:)), keyEquivalent: "")
             i.target = self
@@ -432,6 +487,7 @@ final class HUD {
 
 struct CaptureSettings: View {
     @State private var after = Output.after
+    @State private var freeze = Output.freezeScreen
     @State private var format = Output.format
     @State private var folder = Output.folder
     @State private var delay = Output.delay
@@ -442,6 +498,11 @@ struct CaptureSettings: View {
                 ForEach(AfterCapture.allCases) { Text($0.name).tag($0) }
             }
             .onChange(of: after) { _, v in Output.after = v }
+            Toggle(T("고르는 동안 화면 멈추기", "Freeze the screen while picking"), isOn: $freeze)
+                .onChange(of: freeze) { _, v in Output.freezeScreen = v }
+            Text(freeze ? T("⌥A 를 누른 순간의 화면을 찍어요. 영상은 멈춘 채로 보여요.", "Captures the screen as it was when you pressed ⌥A. Videos look paused.")
+                        : T("영상도 계속 움직이고, 손을 뗀 순간의 화면을 찍어요.", "Videos keep playing; captures the moment you let go."))
+                .font(.caption).foregroundStyle(.secondary)
             if after == .toolbar {
                 Text(T("툴바에서 Enter 로 복사, ⌘S 로 저장해요. 주석은 숫자 키 1–6 으로 골라요.",
                        "In the toolbar, Enter copies and ⌘S saves. Pick annotation tools with keys 1–6."))
@@ -497,8 +558,8 @@ struct RecordSettingsView: View {
             .pickerStyle(.segmented)
             .onChange(of: fps) { _, v in RecordSettings.fps = v }
             Toggle(T("끝나면 Finder에서 보여 주기", "Show in Finder when done"), isOn: $reveal).onChange(of: reveal) { _, v in RecordSettings.revealWhenDone = v }
-            Text(T("⌥W 로 영역을 고르고 Enter 를 누르면 3초 뒤에 시작해요. 메뉴 막대의 빨간 버튼이나 ⌥W 로 멈춰요. MP4 로 저장해요.",
-                   "Pick an area with ⌥W and press Enter; recording starts in 3 seconds. Stop with the red menu bar button or ⌥W. Saved as MP4."))
+            Text(T("⌥W 로 영역을 고르고 Enter 를 누르면 바로 시작해요. 메뉴 막대의 빨간 버튼이나 ⌥W 로 멈춰요. MP4 로 저장해요.",
+                   "Pick an area with ⌥W and press Enter to start recording. Stop with the red menu bar button or ⌥W. Saved as MP4."))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

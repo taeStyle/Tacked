@@ -49,8 +49,9 @@ final class RecordFrame: NSPanel {
 
 final class RecordFrameView: NSView {
     var count: Int? { didSet { needsDisplay = true } }
+    var paused = false { didSet { needsDisplay = true } }
     override func draw(_ dirty: CGRect) {
-        let red = NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)
+        let red = paused ? NSColor.systemYellow : NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)
         red.setStroke()
         let p = NSBezierPath(rect: bounds.insetBy(dx: 2, dy: 2))
         p.lineWidth = 2
@@ -68,21 +69,96 @@ final class RecordFrameView: NSView {
     }
 }
 
+/// 녹화 영역 바로 밖에 뜨는 작은 조작판: [일시정지/이어서] [정지] 경과 시간.
+/// 메뉴 막대 아이콘이 메뉴 막대 관리 앱에 숨겨져 있어도 여기서 멈출 수 있다. 녹화에는 찍히지 않는다.
+final class RecordControls: NSPanel {
+    let pause: NSButton
+    private let stop: NSButton
+    private let time = NSTextField(labelWithString: "0:00")
+
+    init(near r: CGRect, target: AnyObject, pauseAction: Selector, stopAction: Selector) {
+        pause = NSButton(image: NSImage(), target: target, action: pauseAction)
+        stop = NSButton(image: NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)!, target: target, action: stopAction)
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .statusBar
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovableByWindowBackground = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow; bg.blendingMode = .behindWindow; bg.state = .active
+        bg.appearance = NSAppearance(named: .darkAqua)
+        bg.wantsLayer = true; bg.layer?.cornerRadius = 10; bg.layer?.masksToBounds = true
+        for b in [pause, stop] {
+            b.isBordered = false
+            b.contentTintColor = .white
+            b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        }
+        stop.contentTintColor = NSColor(srgbRed: 1, green: 0.3, blue: 0.27, alpha: 1)
+        stop.toolTip = T("녹화 멈추기 (⌥W)", "Stop recording (⌥W)")
+        time.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        time.textColor = .white
+        let sv = NSStackView(views: [pause, stop, time])
+        sv.spacing = 4
+        sv.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 12)
+        sv.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(sv)
+        NSLayoutConstraint.activate([
+            sv.leadingAnchor.constraint(equalTo: bg.leadingAnchor), sv.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            sv.topAnchor.constraint(equalTo: bg.topAnchor), sv.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        contentView = bg
+        update(0, paused: false)
+        let size = CGSize(width: max(sv.fittingSize.width, 130), height: sv.fittingSize.height)
+
+        // 자리: 영역 아래 가운데. 화면 밖이면 위, 그것도 안 되면 영역 안쪽 아래(녹화에는 안 찍힌다)
+        let primary = NSScreen.screens.first?.frame.height ?? 0
+        let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: primary - r.midY)) } ?? NSScreen.main!
+        let vf = screen.visibleFrame
+        var o = CGPoint(x: r.midX - size.width / 2, y: primary - r.maxY - 12 - size.height)
+        if o.y < vf.minY + 4 { o.y = primary - r.minY + 12 }
+        if o.y + size.height > vf.maxY - 4 { o.y = primary - r.maxY + 16 }
+        o.x = min(max(o.x, vf.minX + 4), vf.maxX - size.width - 4)
+        setFrame(CGRect(origin: o, size: size), display: true)
+    }
+
+    func update(_ t: TimeInterval, paused: Bool) {
+        let name = paused ? "play.fill" : "pause.fill"
+        pause.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        pause.toolTip = paused ? T("이어서 녹화", "Resume") : T("일시정지", "Pause")
+        time.stringValue = Recorder.clock(t) + (paused ? T(" 일시정지", " paused") : "")
+        time.textColor = paused ? .systemYellow : .white
+    }
+}
+
 @MainActor
 final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCStreamOutput {
     static var current: Recorder?
     /// 메뉴 막대 표시를 바꾸는 곳(AppDelegate 가 정한다). nil 이면 녹화가 끝난 것.
-    static var onState: ((TimeInterval?) -> Void)?
+    /// (경과 시간, 일시정지 중인지). 경과 시간이 nil 이면 녹화가 끝난 것.
+    static var onState: ((TimeInterval?, Bool) -> Void)?
     static var isBusy: Bool { current != nil }
 
     private let frame: RecordFrame
+    private var controls: RecordControls?
     private let rect: CGRect           // 전역 좌표(왼쪽 위 기준)
     private let displayID: CGDirectDisplayID
     private let scale: CGFloat
     private var stream: SCStream?
     private var output: SCRecordingOutput?
-    private var url: URL?
-    private var started: Date?
+    private var url: URL?                 // 마지막에 저장할 파일
+    private var parts: [URL] = []         // 일시정지할 때마다 끊긴 조각 파일들
+    private var partDir: URL?
+    private var segStart: Date?           // 지금 조각을 시작한 때(일시정지 중이면 nil)
+    private var recorded: TimeInterval = 0 // 앞 조각들의 길이 합
+    private(set) var paused = false
+    private var started = false           // 첫 조각이 시작됐는지
+    private var filter: SCContentFilter?
+    private var config: SCStreamConfiguration?
+    private var elapsed: TimeInterval { recorded + (segStart.map { Date().timeIntervalSince($0) } ?? 0) }
     private var timer: Timer?
     private var counting = true
     private var finished: CheckedContinuation<Void, Never>?
@@ -93,14 +169,14 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCS
         frame = RecordFrame(global: rect)
     }
 
-    /// 테두리를 띄우고 3초 센 뒤 녹화를 시작한다.
+    /// 테두리를 띄우고 바로 녹화를 시작한다.
     static func begin(rect: CGRect, displayID: CGDirectDisplayID, scale: CGFloat) {
         guard current == nil else { return }
         let r = Recorder(rect: rect, displayID: displayID, scale: scale)
         current = r
         r.frame.orderFrontRegardless()
-        onState?(0)
-        r.countdown(3)
+        onState?(0, false)
+        r.countdown(0)
     }
 
     private func countdown(_ n: Int) {
@@ -144,26 +220,22 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCS
             if mic { c.microphoneCaptureDeviceID = AVCaptureDevice.default(for: .audio)?.uniqueID }
 
             let file = Output.folder.appendingPathComponent(Output.fileName(.png).replacingOccurrences(of: ".png", with: ".mp4"))
-            let oc = SCRecordingOutputConfiguration()
-            oc.outputURL = file
-            oc.outputFileType = .mp4
-            oc.videoCodecType = .h264
-            let out = SCRecordingOutput(configuration: oc, delegate: self)
-
-            let s = SCStream(filter: filter, configuration: c, delegate: self)
-            // 녹화 출력만 써도 되지만, 받을 곳이 없다는 경고가 쌓이지 않게 빈 출력을 붙여 둔다
-            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: sink)
-            if c.capturesAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: sink) }
-            if mic { try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: sink) }
-            try s.addRecordingOutput(out)
-            try await s.startCapture()
-            stream = s; output = out; url = file
-            started = Date()
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tacked-rec-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            partDir = dir
+            self.filter = filter; config = c; url = file
+            try await startPart()
+            started = true
             print("recording \(c.width)x\(c.height) audio=\(c.capturesAudio) mic=\(mic) → \(file.path)"); fflush(stdout)
-            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { if let t = self?.started { Recorder.onState?(Date().timeIntervalSince(t)) } }
+            let ctl = RecordControls(near: rect, target: self, pauseAction: #selector(pauseTapped), stopAction: #selector(stopTapped))
+            ctl.orderFrontRegardless()
+            controls = ctl
+            timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let r = self, r.started { Recorder.onState?(r.elapsed, r.paused); r.controls?.update(r.elapsed, paused: r.paused) }
+                }
             }
-            Recorder.onState?(0)
+            Recorder.onState?(0, false)
         } catch {
             close()
             HUD.shared.show(T("녹화를 시작하지 못했어요: ", "Couldn't start recording: ") + error.localizedDescription, seconds: 3)
@@ -172,26 +244,124 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCS
 
     enum Fail: Error { case noDisplay }
 
+    @objc private func pauseTapped() { print("pauseTapped"); togglePause() }
+    func demoClickPause() { controls?.pause.performClick(nil) }
+    @objc private func stopTapped() { print("stopTapped"); stop() }
+
+    /// 새 조각 파일에 쓰는 녹화 출력을 만든다.
+    private func newPart() -> SCRecordingOutput {
+        let u = (partDir ?? FileManager.default.temporaryDirectory).appendingPathComponent("part-\(parts.count).mp4")
+        parts.append(u)
+        let oc = SCRecordingOutputConfiguration()
+        oc.outputURL = u
+        oc.outputFileType = .mp4
+        oc.videoCodecType = .h264
+        return SCRecordingOutput(configuration: oc, delegate: self)
+    }
+
+    /// 새 조각: 스트림을 새로 만들어 새 파일에 녹화를 시작한다.
+    private func startPart() async throws {
+        guard let filter, let c = config else { throw Fail.noDisplay }
+        let out = newPart()
+        let s = SCStream(filter: filter, configuration: c, delegate: self)
+        // 녹화 출력만 써도 되지만, 받을 곳이 없다는 경고가 쌓이지 않게 빈 출력을 붙여 둔다
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: sink)
+        if c.capturesAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: sink) }
+        if c.captureMicrophone { try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: sink) }
+        try s.addRecordingOutput(out)
+        try await s.startCapture()
+        stream = s; output = out
+        segStart = Date()
+    }
+
+    private var toggling = false
+
+    /// 일시정지: 스트림을 멈춰 지금 조각 파일을 닫는다. 다시 누르면 새 조각으로 이어서 녹화한다.
+    func togglePause() {
+        print("togglePause paused=\(paused) started=\(started) toggling=\(toggling)"); fflush(stdout)
+        guard started, !toggling else { return }
+        toggling = true
+        if paused {
+            Task {
+                defer { toggling = false }
+                do { try await startPart() } catch {
+                    HUD.shared.show(T("다시 시작하지 못했어요: ", "Couldn't resume: ") + error.localizedDescription, seconds: 3); return
+                }
+                paused = false
+                frame.view.paused = false
+                HUD.shared.show(T("이어서 녹화해요", "Recording resumed"))
+                refresh()
+            }
+        } else {
+            recorded = elapsed; segStart = nil; paused = true
+            frame.view.paused = true
+            let s = stream
+            stream = nil; output = nil
+            refresh()
+            HUD.shared.show(T("일시정지했어요 · ▶ 를 누르면 이어서 녹화해요", "Paused · press ▶ to resume"), seconds: 2)
+            Task {
+                defer { toggling = false }
+                try? await s?.stopCapture()
+            }
+        }
+    }
+
+    private func refresh() {
+        Recorder.onState?(elapsed, paused)
+        controls?.update(elapsed, paused: paused)
+    }
+
+    /// 조각들을 한 파일로 잇는다. 조각이 하나면 옮기기만 한다.
+    private static func join(_ parts: [URL], to out: URL) async throws {
+        let ok = parts.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !ok.isEmpty else { throw Fail.noDisplay }
+        if ok.count == 1 { try FileManager.default.moveItem(at: ok[0], to: out); return }
+        let comp = AVMutableComposition()
+        var at = CMTime.zero
+        for u in ok {
+            let a = AVURLAsset(url: u)
+            let d = try await a.load(.duration)
+            guard d > .zero else { continue }
+            try await comp.insertTimeRange(CMTimeRange(start: .zero, duration: d), of: a, at: at)
+            at = at + d
+        }
+        guard let ex = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { throw Fail.noDisplay }
+        try await ex.export(to: out, as: .mp4)
+    }
+
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {}
 
     /// 녹화를 멈추고 파일을 마무리한다. 3초 세는 중이면 그냥 취소한다.
     func stop() {
+        print("stop called"); fflush(stdout)
         counting = false
-        guard let s = stream else { close(); HUD.shared.show(T("녹화를 취소했어요", "Recording canceled")); return }
-        let length = started.map { Date().timeIntervalSince($0) } ?? 0
+        guard started else { close(); HUD.shared.show(T("녹화를 취소했어요", "Recording canceled")); return }
+        let s = stream
+        let length = elapsed
+        let wasPaused = paused || s == nil
         timer?.invalidate()
         HUD.shared.show(T("녹화를 저장하는 중…", "Saving the recording…"), seconds: 30)
         Task {
-            try? await s.stopCapture()
-            // 파일이 다 써질 때까지 기다린다(최대 5초)
-            await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in
-                finished = k
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.resumeFinished() }
+            try? await s?.stopCapture()
+            // 일시정지 직후라면 앞 조각이 닫힐 틈을 조금 준다
+            if wasPaused { try? await Task.sleep(nanoseconds: 500_000_000) }
+            // 파일이 다 써질 때까지 기다린다(최대 5초). 일시정지 중이면 조각은 이미 닫혀 있다
+            if !wasPaused {
+                await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in
+                    finished = k
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.resumeFinished() }
+                }
             }
             let file = url
+            let pieces = parts, dir = partDir
             close()
-            let ok = file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-            print("recorded \(Int(length))s ok=\(ok)"); fflush(stdout)
+            var ok = false
+            if let f = file {
+                do { try await Recorder.join(pieces, to: f); ok = true }
+                catch { print("join failed: \(error)"); fflush(stdout) }
+            }
+            if let dir { try? FileManager.default.removeItem(at: dir) }
+            print("recorded \(Int(length))s parts=\(pieces.count) ok=\(ok)"); fflush(stdout)
             if ok, let f = file {
                 HUD.shared.show(T("녹화를 저장했어요 · ", "Recording saved · ") + Recorder.clock(length))
                 if RecordSettings.revealWhenDone && Output.testFolder == nil { NSWorkspace.shared.activateFileViewerSelecting([f]) }
@@ -206,9 +376,10 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCS
     private func close() {
         timer?.invalidate()
         frame.orderOut(nil)
+        controls?.orderOut(nil); controls = nil
         stream = nil; output = nil
         Recorder.current = nil
-        Recorder.onState?(nil)
+        Recorder.onState?(nil, false)
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ o: SCRecordingOutput) {
@@ -222,7 +393,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate, SCS
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
         print("stream stopped: \(error)"); fflush(stdout)
-        Task { @MainActor in if Recorder.current === self, self.stream != nil { self.stop() } }
+        // 일시정지로 일부러 멈춘 스트림이면 무시한다. 지금 녹화 중인 스트림이 멈췄을 때만 끝낸다
+        let id = ObjectIdentifier(stream)
+        Task { @MainActor in
+            if Recorder.current === self, let cur = self.stream, ObjectIdentifier(cur) == id { self.stop() }
+        }
     }
 
     static func clock(_ t: TimeInterval) -> String {
@@ -261,7 +436,7 @@ final class RecordBar: NSVisualEffectView {
         start.bezelStyle = .rounded
         start.bezelColor = NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)
         start.keyEquivalent = "\r"
-        start.toolTip = T("3초 뒤에 시작해요 (Enter)", "Starts in 3 seconds (Enter)")
+        start.toolTip = T("바로 시작해요 (Enter)", "Starts right away (Enter)")
 
         let stack = NSStackView(views: [system, mic, close, start])
         stack.orientation = .horizontal

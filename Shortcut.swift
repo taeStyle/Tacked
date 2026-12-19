@@ -90,7 +90,8 @@ final class HotKeys {
                 GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                   nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
                 let all = Action.allCases
-                if Int(id.id) < all.count { let a = all[Int(id.id)]; DispatchQueue.main.async { HotKeys.shared.onPress?(a) } }
+                if id.id == HotKeys.escapeID { DispatchQueue.main.async { HotKeys.shared.onEscape?() } }
+                else if Int(id.id) < all.count { let a = all[Int(id.id)]; DispatchQueue.main.async { HotKeys.shared.onPress?(a) } }
                 return noErr
             }, 1, &spec, nil, &handler)
         }
@@ -103,6 +104,21 @@ final class HotKeys {
             let st = RegisterEventHotKey(s.keyCode, s.mods, id, GetApplicationEventTarget(), 0, &ref)
             if st == noErr, let ref { refs[a] = ref } else { failed.insert(a); print("hotkey \(a.rawValue) \(s.display) failed: \(st)") }
         }
+    }
+
+    /// 고르는 화면이 떠 있는 동안만 Esc 를 잡는다. 다른 앱이 앞에 있어도 Esc 로 취소할 수 있게.
+    static let escapeID: UInt32 = 99
+    var onEscape: (() -> Void)?
+    private var escapeRef: EventHotKeyRef?
+    func grabEscape() {
+        guard escapeRef == nil else { return }
+        var ref: EventHotKeyRef?
+        let id = EventHotKeyID(signature: OSType(0x5441_434B), id: HotKeys.escapeID)
+        if RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &ref) == noErr { escapeRef = ref }
+    }
+    func releaseEscape() {
+        if let r = escapeRef { UnregisterEventHotKey(r) }
+        escapeRef = nil; onEscape = nil
     }
 
     func unregisterAll() { for r in refs.values { UnregisterEventHotKey(r) }; refs = [:] }
