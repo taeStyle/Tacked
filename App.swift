@@ -1,0 +1,332 @@
+// 오려두기 1단계: 메뉴 막대 앱, 설정 창, 전역 단축키, 화면 기록 권한 확인과 안내.
+// 캡처·녹화 자체는 2단계부터. 지금은 단축키를 누르면 무엇이 눌렸는지만 잠깐 보여 준다.
+import AppKit
+import SwiftUI
+import ServiceManagement
+
+@main enum Main {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+let appName = T("오려두기", "Oryeodugi")
+
+// MARK: - 화면 기록 권한
+
+enum ScreenPermission {
+    /// 지금 화면을 기록할 수 있는지. 허용한 뒤에는 앱을 다시 켜야 true 가 된다.
+    static var granted: Bool { CGPreflightScreenCaptureAccess() }
+
+    /// macOS 에 허용을 묻는다. 처음 한 번은 시스템 창이 뜨고, 목록에 오려두기가 올라간다.
+    static func request() { _ = CGRequestScreenCaptureAccess() }
+
+    static func openSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    /// 허용을 반영하려고 앱을 새로 띄우고 지금 것은 끈다.
+    @MainActor static func relaunch() {
+        let c = NSWorkspace.OpenConfiguration()
+        c.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: c) { _, _ in
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+}
+
+// MARK: - 앱
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var item: NSStatusItem!
+    private var settingsWindow: NSWindow?
+    private var permissionWindow: NSWindow?
+    private let hud = HUD()
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: appName)
+        img?.isTemplate = true
+        item.button?.image = img
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+
+        HotKeys.shared.onPress = { [weak self] a in self?.run(a) }
+        HotKeys.shared.registerAll()
+        NotificationCenter.default.addObserver(forName: .shortcutsChanged, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { HotKeys.shared.registerAll() }
+        }
+
+        if !ScreenPermission.granted { showPermission() }
+        if CommandLine.arguments.contains("-press"), let a = CommandLine.arguments.last.flatMap(Action.init) { run(a) }
+    }
+
+    /// 이미 켜진 앱을 Finder나 open 으로 다시 열면: 권한이 없으면 안내 창, 있으면 설정 창.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if ScreenPermission.granted { openSettings() } else { showPermission() }
+        return false
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        for a in [Action.capture, .fullScreen, .delayed, .ocr, .record] {
+            let i = NSMenuItem(title: a.name, action: #selector(menuAction(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = a.rawValue
+            if let s = a.shortcut { i.title += "   " + s.display }
+            menu.addItem(i)
+            if a == .ocr { menu.addItem(.separator()) }
+        }
+        menu.addItem(.separator())
+        if !ScreenPermission.granted {
+            let p = NSMenuItem(title: T("화면 기록 허용하기…", "Allow Screen Recording…"), action: #selector(openPermission), keyEquivalent: "")
+            p.target = self
+            menu.addItem(p)
+        }
+        let s = NSMenuItem(title: T("설정…", "Settings…"), action: #selector(openSettings), keyEquivalent: ",")
+        s.target = self
+        menu.addItem(s)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: T("\(appName) 종료", "Quit \(appName)"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    @objc private func menuAction(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let a = Action(rawValue: raw) { run(a) }
+    }
+
+    /// 단축키나 메뉴로 부른 동작. 권한이 없으면 안내 창부터.
+    func run(_ a: Action) {
+        print("action \(a.rawValue)"); fflush(stdout)
+        guard ScreenPermission.granted else { showPermission(); return }
+        hud.show(a.name + T(" · 2단계에서 만들어요", " · coming in step 2"))
+    }
+
+    @objc private func openPermission() { showPermission() }
+
+    func showPermission() {
+        if permissionWindow == nil {
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = appName
+            w.contentView = NSHostingView(rootView: PermissionView())
+            w.isReleasedWhenClosed = false
+            w.center()
+            permissionWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        permissionWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = T("\(appName) 설정", "\(appName) Settings")
+            w.contentView = NSHostingView(rootView: SettingsRoot())
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+}
+
+extension Notification.Name {
+    static let shortcutsChanged = Notification.Name("shortcutsChanged")
+}
+
+// MARK: - 권한 안내 창
+
+struct PermissionView: View {
+    @State private var asked = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(T("화면 기록 허용이 필요해요", "Screen Recording permission needed"), systemImage: "rectangle.dashed.badge.record")
+                .font(.title3.bold())
+            Text(T("화면을 캡처하고 녹화하려면 macOS에서 \(appName)의 화면 기록을 허용해야 해요. 캡처한 화면은 이 Mac 밖으로 보내지 않아요.",
+                   "To capture and record your screen, macOS needs you to allow Screen Recording for \(appName). Captures never leave this Mac."))
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                step(1, T("아래 '허용하러 가기'를 눌러요.", "Click \"Open System Settings\" below."))
+                step(2, T("시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 기록에서 \(appName)을 켜요.",
+                          "In System Settings → Privacy & Security → Screen & System Audio Recording, turn on \(appName)."))
+                step(3, T("허용은 앱을 다시 켠 뒤부터 적용돼요. '다시 시작'을 눌러요.",
+                          "The permission takes effect after a restart. Click \"Restart\"."))
+            }
+            HStack {
+                Spacer()
+                Button(T("다시 시작", "Restart")) { ScreenPermission.relaunch() }
+                    .disabled(!asked)
+                Button(T("허용하러 가기", "Open System Settings")) {
+                    ScreenPermission.request()
+                    ScreenPermission.openSettings()
+                    asked = true
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+    }
+
+    private func step(_ n: Int, _ s: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(n)").font(.callout.bold()).foregroundStyle(.secondary)
+            Text(s).font(.callout).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - 설정 창
+
+struct SettingsRoot: View {
+    @AppStorage(Lang.key) private var language = Lang.auto.rawValue
+    var body: some View { SettingsView().id(language) }
+}
+
+struct SettingsView: View {
+    @AppStorage(Lang.key) private var language = Lang.auto.rawValue
+    @State private var login = SMAppService.mainApp.status == .enabled
+    @State private var granted = ScreenPermission.granted
+    @State private var version = 0
+
+    var body: some View {
+        Form {
+            Section {
+                if granted {
+                    Label(T("화면 기록이 허용되어 있어요", "Screen Recording is allowed"), systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    HStack {
+                        Label(T("화면 기록 허용이 필요해요", "Screen Recording permission needed"), systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button(T("허용하러 가기", "Open System Settings")) { ScreenPermission.request(); ScreenPermission.openSettings() }
+                        Button(T("다시 시작", "Restart")) { ScreenPermission.relaunch() }
+                    }
+                }
+            }
+            Section(T("단축키", "Shortcuts")) {
+                ForEach(Action.allCases) { a in ShortcutRow(action: a) }
+                    .id(version)
+                Text(T("⌥ 하나만 쓰는 단축키를 쓰면 다른 앱에서 ⌥A(å), ⌥W(∑) 같은 특수문자를 칠 수 없어요.",
+                       "Option-only shortcuts stop you from typing characters like å (⌥A) and ∑ (⌥W) in other apps."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section(T("일반", "General")) {
+                Toggle(T("로그인할 때 열기", "Open at login"), isOn: $login)
+                    .onChange(of: login) { _, on in
+                        do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+                        catch { login = SMAppService.mainApp.status == .enabled }
+                    }
+                Picker(T("언어", "Language"), selection: Binding(get: { Lang(rawValue: language) ?? .auto }, set: { Lang.choice = $0; language = $0.rawValue })) {
+                    ForEach(Lang.allCases) { Text($0.name).tag($0) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+        .onReceive(NotificationCenter.default.publisher(for: .shortcutsChanged)) { _ in version += 1 }
+    }
+}
+
+/// 단축키 한 줄: 이름, 지금 키(눌러서 새로 녹화), 지우기, 기본값.
+struct ShortcutRow: View {
+    let action: Action
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack {
+            Text(action.name)
+            Spacer()
+            if HotKeys.shared.failed.contains(action) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help(T("이 단축키를 등록하지 못했어요. 다른 앱이 쓰고 있을 수 있어요.", "Couldn't register this shortcut. Another app may be using it."))
+            }
+            Button(recording ? T("키를 누르세요…", "Press keys…") : (action.shortcut?.display ?? T("없음", "None"))) {
+                recording ? stop() : start()
+            }
+            .monospaced()
+            if action.shortcut != nil {
+                Button { set(nil) } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(T("단축키 지우기", "Clear shortcut"))
+            } else if action.standard != nil {
+                Button(T("기본값", "Default")) { set(action.standard) }
+            }
+        }
+        .onDisappear { stop() }
+    }
+
+    private func set(_ s: Shortcut?) {
+        action.shortcut = s
+        NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
+    }
+
+    private func start() {
+        recording = true
+        HotKeys.shared.unregisterAll()  // 녹화하는 동안 지금 단축키가 먼저 먹지 않게
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            if e.keyCode == 53 { stop(); return nil }  // Esc: 그만두기
+            if let s = HotKeys.shortcut(from: e) { stop(); set(s) }
+            return nil
+        }
+    }
+
+    private func stop() {
+        recording = false
+        if let m = monitor { NSEvent.removeMonitor(m) }
+        monitor = nil
+        HotKeys.shared.registerAll()
+    }
+}
+
+// MARK: - 잠깐 뜨는 표시
+
+/// 화면 가운데 아래쪽에 1.5초 동안 짧은 글을 띄운다.
+@MainActor
+final class HUD {
+    private var panel: NSPanel?
+    private var hide: DispatchWorkItem?
+
+    func show(_ text: String) {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.textColor = .white
+        let size = label.intrinsicContentSize
+        let rect = CGRect(x: 0, y: 0, width: size.width + 36, height: size.height + 20)
+        let p = panel ?? NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.level = .statusBar
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.ignoresMouseEvents = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let bg = NSView(frame: rect)
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        bg.layer?.cornerRadius = 10
+        label.frame = CGRect(x: 18, y: 10, width: size.width, height: size.height)
+        bg.addSubview(label)
+        p.contentView = bg
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let f = screen?.visibleFrame {
+            p.setFrame(CGRect(x: f.midX - rect.width / 2, y: f.minY + f.height * 0.18, width: rect.width, height: rect.height), display: true)
+        }
+        p.orderFrontRegardless()
+        panel = p
+        hide?.cancel()
+        let w = DispatchWorkItem { [weak p] in p?.orderOut(nil) }
+        hide = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
+    }
+}
