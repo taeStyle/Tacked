@@ -66,6 +66,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if !ScreenPermission.granted { showPermission() }
+        // 확인용: ORY_OUT=폴더 … -demo-edit → 화면 전체를 편집 화면으로 열고 주석을 달아 view.png, render.png 를 남긴다
+        if CommandLine.arguments.contains("-demo-edit"), let out = Output.testFolder {
+            Overlay.forceToolbar = true
+            Overlay.start(fullScreen: true) { _, _, _ in }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                Overlay.current?.demo(to: out)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Overlay.current?.cancel(); NSApp.terminate(nil) }
+            }
+        }
         if CommandLine.arguments.contains("-press"), let a = CommandLine.arguments.last.flatMap(Action.init) { run(a) }
     }
 
@@ -109,6 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch a {
         case .capture:
             Overlay.start { [weak self] img, scale, msg in self?.done(img, scale, msg) }
+        case .fullScreen where Output.after == .toolbar:
+            Overlay.start(fullScreen: true) { [weak self] img, scale, msg in self?.done(img, scale, msg) }
         case .fullScreen:
             let mouse = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main!
@@ -129,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 캡처가 끝나면 설정대로 복사·저장하고 한 줄로 알려 준다.
     private func done(_ img: CGImage?, _ scale: CGFloat, _ msg: String?) {
-        if let img { hud.show(Output.deliver(img, scale: scale)); print("captured \(img.width)x\(img.height) @\(scale)"); fflush(stdout) }
+        if let img { hud.show(Output.deliver(img, scale: scale)) }
         else if let msg { hud.show(msg) }
     }
 
@@ -368,17 +379,23 @@ final class HUD {
 // MARK: - 캡처 설정
 
 struct CaptureSettings: View {
-    @State private var copy = Output.copy
-    @State private var save = Output.save
+    @State private var after = Output.after
     @State private var format = Output.format
     @State private var folder = Output.folder
     @State private var delay = Output.delay
 
     var body: some View {
         Section(T("캡처한 뒤", "After capture")) {
-            Toggle(T("클립보드에 복사", "Copy to clipboard"), isOn: $copy).onChange(of: copy) { _, v in Output.copy = v }
-            Toggle(T("파일로 저장", "Save to a file"), isOn: $save).onChange(of: save) { _, v in Output.save = v }
-            if save {
+            Picker(T("영역을 고르면", "After picking an area"), selection: $after) {
+                ForEach(AfterCapture.allCases) { Text($0.name).tag($0) }
+            }
+            .onChange(of: after) { _, v in Output.after = v }
+            if after == .toolbar {
+                Text(T("툴바에서 Enter 로 복사, ⌘S 로 저장해요. 주석은 숫자 키 1–6 으로 골라요.",
+                       "In the toolbar, Enter copies and ⌘S saves. Pick annotation tools with keys 1–6."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            do {
                 Picker(T("형식", "Format"), selection: $format) {
                     ForEach(ImageFormat.allCases) { Text($0.rawValue.uppercased()).tag($0) }
                 }
