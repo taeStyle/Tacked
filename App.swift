@@ -106,7 +106,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func run(_ a: Action) {
         print("action \(a.rawValue)"); fflush(stdout)
         guard ScreenPermission.granted else { showPermission(); return }
-        hud.show(a.name + T(" · 2단계에서 만들어요", " · coming in step 2"))
+        switch a {
+        case .capture:
+            Overlay.start { [weak self] img, scale, msg in self?.done(img, scale, msg) }
+        case .fullScreen:
+            let mouse = NSEvent.mouseLocation
+            let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main!
+            Task { @MainActor in
+                do {
+                    let f = try await Capture.freeze([screen])
+                    if let f = f.first { done(f.image, f.scale, nil) }
+                } catch { done(nil, 1, error.localizedDescription) }
+            }
+        case .delayed:
+            countdown(Output.delay) { Overlay.start { [weak self] img, scale, msg in self?.done(img, scale, msg) } }
+        case .ocr:
+            hud.show(a.name + T(" · 4단계에서 만들어요", " · coming in step 4"))
+        case .record:
+            hud.show(a.name + T(" · 5단계에서 만들어요", " · coming in step 5"))
+        }
+    }
+
+    /// 캡처가 끝나면 설정대로 복사·저장하고 한 줄로 알려 준다.
+    private func done(_ img: CGImage?, _ scale: CGFloat, _ msg: String?) {
+        if let img { hud.show(Output.deliver(img, scale: scale)); print("captured \(img.width)x\(img.height) @\(scale)"); fflush(stdout) }
+        else if let msg { hud.show(msg) }
+    }
+
+    /// 지연 캡처: 남은 초를 보여 주다가 0이 되면 시작한다. 그동안 메뉴나 툴팁을 열어 둘 수 있다.
+    private func countdown(_ n: Int, then: @escaping () -> Void) {
+        guard n > 0 else { hud.hideNow(); then(); return }
+        hud.show(T("\(n)초 뒤에 찍어요", "Capturing in \(n)s"), seconds: 1.2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countdown(n - 1, then: then) }
     }
 
     @objc private func openPermission() { showPermission() }
@@ -221,6 +252,7 @@ struct SettingsView: View {
                        "Option-only shortcuts stop you from typing characters like å (⌥A) and ∑ (⌥W) in other apps."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            CaptureSettings()
             Section(T("일반", "General")) {
                 Toggle(T("로그인할 때 열기", "Open at login"), isOn: $login)
                     .onChange(of: login) { _, on in
@@ -299,7 +331,9 @@ final class HUD {
     private var panel: NSPanel?
     private var hide: DispatchWorkItem?
 
-    func show(_ text: String) {
+    func hideNow() { hide?.cancel(); panel?.orderOut(nil) }
+
+    func show(_ text: String, seconds: Double = 1.5) {
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 14, weight: .medium)
         label.textColor = .white
@@ -327,6 +361,51 @@ final class HUD {
         hide?.cancel()
         let w = DispatchWorkItem { [weak p] in p?.orderOut(nil) }
         hide = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+    }
+}
+
+// MARK: - 캡처 설정
+
+struct CaptureSettings: View {
+    @State private var copy = Output.copy
+    @State private var save = Output.save
+    @State private var format = Output.format
+    @State private var folder = Output.folder
+    @State private var delay = Output.delay
+
+    var body: some View {
+        Section(T("캡처한 뒤", "After capture")) {
+            Toggle(T("클립보드에 복사", "Copy to clipboard"), isOn: $copy).onChange(of: copy) { _, v in Output.copy = v }
+            Toggle(T("파일로 저장", "Save to a file"), isOn: $save).onChange(of: save) { _, v in Output.save = v }
+            if save {
+                Picker(T("형식", "Format"), selection: $format) {
+                    ForEach(ImageFormat.allCases) { Text($0.rawValue.uppercased()).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: format) { _, v in Output.format = v }
+                HStack {
+                    Text(T("저장할 곳", "Save to"))
+                    Spacer()
+                    Text(folder.lastPathComponent).foregroundStyle(.secondary)
+                    Button(T("바꾸기…", "Change…")) { pick() }
+                }
+            }
+            Picker(T("지연 캡처", "Delayed capture"), selection: $delay) {
+                ForEach([3, 5, 10], id: \.self) { Text(T("\($0)초", "\($0) s")).tag($0) }
+            }
+            .onChange(of: delay) { _, v in Output.delay = v }
+        }
+    }
+
+    private func pick() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.canCreateDirectories = true
+        p.directoryURL = folder
+        p.prompt = T("고르기", "Choose")
+        NSApp.activate(ignoringOtherApps: true)
+        if p.runModal() == .OK, let u = p.url { folder = u; Output.folder = u }
     }
 }
