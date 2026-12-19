@@ -49,6 +49,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsWindow: NSWindow?
     private var permissionWindow: NSWindow?
     private let hud = HUD.shared
+    private var menu: NSMenu!
+
+    /// 녹화 중에는 메뉴 막대 아이콘이 빨간 정지 버튼과 경과 시간이 되고, 누르면 멈춘다.
+    private func showRecording(_ t: TimeInterval?) {
+        guard let b = item.button else { return }
+        if let t {
+            let img = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: T("녹화 멈추기", "Stop recording"))
+            img?.isTemplate = false
+            b.image = img?.withSymbolConfiguration(.init(paletteColors: [.white, NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1)]))
+            b.imagePosition = .imageLeading
+            b.title = " " + Recorder.clock(t)
+            b.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            item.length = NSStatusItem.variableLength
+            item.menu = nil
+            b.target = self
+            b.action = #selector(stopRecording)
+            b.toolTip = T("녹화 멈추기", "Stop recording")
+        } else {
+            let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: appName)
+            img?.isTemplate = true
+            b.image = img
+            b.title = ""
+            b.toolTip = nil
+            b.action = nil
+            item.length = NSStatusItem.squareLength
+            item.menu = menu
+        }
+    }
+
+    @objc private func stopRecording() { Recorder.current?.stop() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -58,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
+        self.menu = menu
+        Recorder.onState = { [weak self] t in self?.showRecording(t) }
 
         HotKeys.shared.onPress = { [weak self] a in self?.run(a) }
         HotKeys.shared.registerAll()
@@ -74,6 +106,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Overlay.current?.demo(to: out)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 6) { Overlay.current?.cancel(); NSApp.terminate(nil) }
             }
+        }
+        // 확인용: TACKED_OUT=폴더 … -demo-record → 마우스가 있는 화면 가운데 800×500 을 5초 녹화하고 끝낸다
+        if CommandLine.arguments.contains("-demo-record"), Output.testFolder != nil {
+            let m = NSEvent.mouseLocation
+            let sc = NSScreen.screens.first { $0.frame.contains(m) } ?? NSScreen.main!
+            let id = Capture.displayID(sc)
+            let b = CGDisplayBounds(id)
+            Recorder.begin(rect: CGRect(x: b.midX - 400, y: b.midY - 250, width: 800, height: 500), displayID: id, scale: sc.backingScaleFactor)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.5) { Recorder.current?.stop() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 14) { NSApp.terminate(nil) }
         }
         if CommandLine.arguments.contains("-press"), let a = CommandLine.arguments.last.flatMap(Action.init) { run(a) }
     }
@@ -140,7 +182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .ocr:
             Overlay.start(ocr: true) { [weak self] img, scale, msg in self?.done(img, scale, msg) }
         case .record:
-            hud.show(a.name + T(" · 5단계에서 만들어요", " · coming in step 5"))
+            if let r = Recorder.current { r.stop() }
+            else { Overlay.start(record: true) { [weak self] img, scale, msg in self?.done(img, scale, msg) } }
         }
     }
 
@@ -271,6 +314,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             CaptureSettings()
+            RecordSettingsView()
             Section(T("일반", "General")) {
                 Toggle(T("로그인할 때 열기", "Open at login"), isOn: $login)
                     .onChange(of: login) { _, on in
@@ -432,5 +476,30 @@ struct CaptureSettings: View {
         p.prompt = T("고르기", "Choose")
         NSApp.activate(ignoringOtherApps: true)
         if p.runModal() == .OK, let u = p.url { folder = u; Output.folder = u }
+    }
+}
+
+struct RecordSettingsView: View {
+    @State private var system = RecordSettings.systemAudio
+    @State private var mic = RecordSettings.microphone
+    @State private var clicks = RecordSettings.showClicks
+    @State private var reveal = RecordSettings.revealWhenDone
+    @State private var fps = RecordSettings.fps
+
+    var body: some View {
+        Section(T("녹화", "Recording")) {
+            Toggle(T("시스템 소리 녹음", "Record system audio"), isOn: $system).onChange(of: system) { _, v in RecordSettings.systemAudio = v }
+            Toggle(T("마이크 녹음", "Record the microphone"), isOn: $mic).onChange(of: mic) { _, v in RecordSettings.microphone = v }
+            Toggle(T("마우스 클릭 표시", "Show mouse clicks"), isOn: $clicks).onChange(of: clicks) { _, v in RecordSettings.showClicks = v }
+            Picker(T("초당 프레임", "Frame rate"), selection: $fps) {
+                Text("30").tag(30); Text("60").tag(60)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: fps) { _, v in RecordSettings.fps = v }
+            Toggle(T("끝나면 Finder에서 보여 주기", "Show in Finder when done"), isOn: $reveal).onChange(of: reveal) { _, v in RecordSettings.revealWhenDone = v }
+            Text(T("⌥W 로 영역을 고르고 Enter 를 누르면 3초 뒤에 시작해요. 메뉴 막대의 빨간 버튼이나 ⌥W 로 멈춰요. MP4 로 저장해요.",
+                   "Pick an area with ⌥W and press Enter; recording starts in 3 seconds. Stop with the red menu bar button or ⌥W. Saved as MP4."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

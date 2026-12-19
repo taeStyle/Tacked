@@ -208,7 +208,10 @@ final class Overlay {
     private var busy = false
     /// 편집 중이면: 그 화면의 고르는 창, 편집 영역, 툴바
     private var editing: (view: OverlayView, editor: EditorView, toolbar: Toolbar)?
-    var isEditing: Bool { editing != nil }
+    var isEditing: Bool { editing != nil || recordUI != nil }
+    /// 녹화(⌥W)로 열었으면: 영역을 고른 뒤 녹화 막대를 띄운다.
+    var recordMode = false
+    private var recordUI: (view: OverlayView, shown: NSView, bar: RecordBar, rect: CGRect)?
     /// 텍스트 추출 단축키로 열었으면: 고르자마자 글자를 읽어 복사한다(툴바 없이).
     var ocrOnly = false
 
@@ -218,7 +221,7 @@ final class Overlay {
 
     /// 화면을 얼리고 고르는 화면을 띄운다.
     /// fullScreen 이면 마우스가 있는 화면 전체를 고른 채로 시작한다.
-    static func start(fullScreen: Bool = false, ocr: Bool = false, onDone: @escaping (CGImage?, CGFloat, String?) -> Void) {
+    static func start(fullScreen: Bool = false, ocr: Bool = false, record: Bool = false, onDone: @escaping (CGImage?, CGFloat, String?) -> Void) {
         guard current == nil else { return }
         let wins = Capture.windows()
         Task { @MainActor in
@@ -226,6 +229,7 @@ final class Overlay {
                 let f = try await Capture.freeze(NSScreen.screens)
                 let o = Overlay(frozen: f, windows: wins, onDone: onDone)
                 o.ocrOnly = ocr
+                o.recordMode = record
                 current = o
                 o.show()
                 if fullScreen {
@@ -261,7 +265,7 @@ final class Overlay {
     /// 창을 모두 닫고 결과를 넘긴다.
     func finish(_ img: CGImage?, scale: CGFloat, _ msg: String? = nil) {
         if cursorPushed { NSCursor.pop(); cursorPushed = false }
-        editing = nil
+        editing = nil; recordUI = nil
         for p in panels { p.orderOut(nil) }
         panels = []; views = []
         Overlay.current = nil
@@ -296,6 +300,7 @@ final class Overlay {
 
     /// 고른 그림을 툴바로 편집하거나(기본), 설정에 따라 바로 내보낸다.
     private func present(_ img: CGImage, scale: CGFloat, rect: CGRect) {
+        if recordMode { showRecordBar(img, scale: scale, rect: rect); return }
         if ocrOnly {
             finish(nil, scale: 1)
             HUD.shared.show(T("글자를 읽는 중…", "Reading text…"), seconds: 120)
@@ -363,9 +368,43 @@ final class Overlay {
         Task { @MainActor in HUD.shared.show(await OCR.copyText(of: img)) }
     }
 
+    /// 녹화할 영역을 밝게 보여 주고 그 옆에 녹화 막대를 띄운다.
+    private func showRecordBar(_ img: CGImage, scale: CGFloat, rect: CGRect) {
+        guard let v = views.max(by: { area($0.frozen.bounds.intersection(rect)) < area($1.frozen.bounds.intersection(rect)) }) else { cancel(); return }
+        let r = rect.intersection(v.frozen.bounds)
+        if cursorPushed { NSCursor.pop(); cursorPushed = false }
+        let local = r.offsetBy(dx: -v.frozen.bounds.minX, dy: -v.frozen.bounds.minY)
+        let shown = NSView(frame: local)
+        shown.wantsLayer = true
+        shown.layer?.contents = v.frozen.crop(r) ?? img
+        shown.layer?.contentsGravity = .resize
+        shown.layer?.borderColor = NSColor(srgbRed: 1, green: 0.23, blue: 0.19, alpha: 1).cgColor
+        shown.layer?.borderWidth = 2
+        let bar = RecordBar(onStart: { [weak self] in self?.startRecording() }, onClose: { [weak self] in self?.cancel() })
+        v.addSubview(shown)
+        v.addSubview(bar)
+        bar.setFrameOrigin(Overlay.toolbarOrigin(bar.frame.size, for: local, in: v.bounds))
+        recordUI = (v, shown, bar, r)
+        for x in views { x.needsDisplay = true }
+        v.window?.makeKey()
+        v.window?.makeFirstResponder(v)
+    }
+
+    func startRecording() {
+        guard let u = recordUI else { return }
+        let f = u.view.frozen
+        finish(nil, scale: 1)
+        Recorder.begin(rect: u.rect, displayID: f.displayID, scale: f.scale)
+    }
+
     /// 아직 주석이 없으면 다시 고르기로 돌아간다.
     func reselect() {
-        guard let e = editing else { return }
+        if let u = recordUI { u.shown.removeFromSuperview(); u.bar.removeFromSuperview(); recordUI = nil }
+        guard let e = editing else {
+            NSCursor.crosshair.push(); cursorPushed = true
+            for v in views { v.refreshHover() }
+            return
+        }
         e.editor.removeFromSuperview(); e.toolbar.removeFromSuperview()
         editing = nil
         NSCursor.crosshair.push(); cursorPushed = true
@@ -376,6 +415,14 @@ final class Overlay {
 
     /// 편집 중 키보드. 처리했으면 true.
     func editKey(_ e: NSEvent) -> Bool {
+        if recordUI != nil {
+            switch e.keyCode {
+            case 53: cancel()
+            case 36, 76: startRecording()
+            default: return false
+            }
+            return true
+        }
         guard let ed = editing?.editor else { return false }
         let cmd = e.modifierFlags.contains(.command)
         let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
