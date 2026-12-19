@@ -209,6 +209,8 @@ final class Overlay {
     /// 편집 중이면: 그 화면의 고르는 창, 편집 영역, 툴바
     private var editing: (view: OverlayView, editor: EditorView, toolbar: Toolbar)?
     var isEditing: Bool { editing != nil }
+    /// 텍스트 추출 단축키로 열었으면: 고르자마자 글자를 읽어 복사한다(툴바 없이).
+    var ocrOnly = false
 
     init(frozen: [Frozen], windows: [PickWindow], onDone: @escaping (CGImage?, CGFloat, String?) -> Void) {
         self.frozen = frozen; self.windows = windows; self.onDone = onDone
@@ -216,13 +218,14 @@ final class Overlay {
 
     /// 화면을 얼리고 고르는 화면을 띄운다.
     /// fullScreen 이면 마우스가 있는 화면 전체를 고른 채로 시작한다.
-    static func start(fullScreen: Bool = false, onDone: @escaping (CGImage?, CGFloat, String?) -> Void) {
+    static func start(fullScreen: Bool = false, ocr: Bool = false, onDone: @escaping (CGImage?, CGFloat, String?) -> Void) {
         guard current == nil else { return }
         let wins = Capture.windows()
         Task { @MainActor in
             do {
                 let f = try await Capture.freeze(NSScreen.screens)
                 let o = Overlay(frozen: f, windows: wins, onDone: onDone)
+                o.ocrOnly = ocr
                 current = o
                 o.show()
                 if fullScreen {
@@ -293,6 +296,12 @@ final class Overlay {
 
     /// 고른 그림을 툴바로 편집하거나(기본), 설정에 따라 바로 내보낸다.
     private func present(_ img: CGImage, scale: CGFloat, rect: CGRect) {
+        if ocrOnly {
+            finish(nil, scale: 1)
+            HUD.shared.show(T("글자를 읽는 중…", "Reading text…"), seconds: 120)
+            Task { @MainActor in HUD.shared.show(await OCR.copyText(of: img)) }
+            return
+        }
         guard Output.after == .toolbar || Overlay.forceToolbar else {
             finish(nil, scale: 1, Output.deliver(img, scale: scale)); return
         }
@@ -306,7 +315,9 @@ final class Overlay {
         toolbar = Toolbar(editor: editor,
                           close: { [weak self] in self?.cancel() },
                           save: { [weak self] in self?.export(copy: false) },
-                          copy: { [weak self] in self?.export(copy: true) })
+                          copy: { [weak self] in self?.export(copy: true) },
+                          pin: { [weak self] in self?.pinOut() },
+                          text: { [weak self] in self?.textOut() })
         editor.onChange = { [weak toolbar] in toolbar?.refresh() }
         v.addSubview(editor)
         v.addSubview(toolbar)
@@ -334,6 +345,24 @@ final class Overlay {
         finish(nil, scale: 1, Output.deliver(img, scale: e.scale, copy: copy, save: !copy))
     }
 
+    /// 편집한 그림을 찍은 자리에 띄워 둔다.
+    func pinOut() {
+        guard let (v, e, _) = editing else { return }
+        let img = e.result()
+        let rect = e.frame.offsetBy(dx: v.frozen.bounds.minX, dy: v.frozen.bounds.minY)
+        finish(nil, scale: 1)
+        Pins.pin(img, scale: e.scale, at: rect)
+    }
+
+    /// 편집한 그림에서 글자를 읽어 복사하고 닫는다.
+    func textOut() {
+        guard let e = editing?.editor else { return }
+        let img = e.result()
+        finish(nil, scale: 1)
+            HUD.shared.show(T("글자를 읽는 중…", "Reading text…"), seconds: 120)
+        Task { @MainActor in HUD.shared.show(await OCR.copyText(of: img)) }
+    }
+
     /// 아직 주석이 없으면 다시 고르기로 돌아간다.
     func reselect() {
         guard let e = editing else { return }
@@ -355,6 +384,8 @@ final class Overlay {
         case (false, 36, _), (false, 76, _), (true, _, "c"): export(copy: true)   // Enter, ⌘C
         case (true, _, "s"): export(copy: false)                    // ⌘S
         case (true, _, "z"): ed.undo()
+        case (false, _, "p"): pinOut()
+        case (false, _, "t"): textOut()
         case (false, _, let c) where Int(c).map({ (1...Tool.allCases.count).contains($0) }) == true:
             ed.tool = Tool(rawValue: Int(c)! - 1)!
         default: return false
@@ -386,6 +417,8 @@ final class Overlay {
             try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("view.png"))
         }
         print("demo: editor \(ed.frame) toolbar \(tb.frame) render \(out.width)x\(out.height)"); fflush(stdout)
+        Task { @MainActor in _ = await OCR.copyText(of: out) }
+        pinOut()
     }
 
     func finishLast() {

@@ -326,11 +326,12 @@ final class Toolbar: NSVisualEffectView {
     private var toolButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
     private var undoButton: NSButton!
-    private let actions: (close: () -> Void, save: () -> Void, copy: () -> Void)
+    private let actions: (close: () -> Void, save: () -> Void, copy: () -> Void, pin: () -> Void, text: () -> Void)
 
-    init(editor: EditorView, close: @escaping () -> Void, save: @escaping () -> Void, copy: @escaping () -> Void) {
+    init(editor: EditorView, close: @escaping () -> Void, save: @escaping () -> Void, copy: @escaping () -> Void,
+         pin: @escaping () -> Void, text: @escaping () -> Void) {
         self.editor = editor
-        self.actions = (close, save, copy)
+        self.actions = (close, save, copy, pin, text)
         super.init(frame: .zero)
         material = .hudWindow
         blendingMode = .behindWindow
@@ -359,6 +360,9 @@ final class Toolbar: NSVisualEffectView {
         items.append(gap())
         undoButton = button("arrow.uturn.backward", tip: T("되돌리기 (⌘Z)", "Undo (⌘Z)"), action: #selector(undo))
         items.append(undoButton)
+        items.append(gap())
+        items.append(button("pin", tip: T("화면에 띄워 두기 (P)", "Pin to screen (P)"), action: #selector(pinTapped)))
+        items.append(button("text.viewfinder", tip: T("텍스트 추출 (T)", "Extract text (T)"), action: #selector(textTapped)))
         items.append(gap())
         items.append(button("xmark", tip: T("닫기 (Esc)", "Close (Esc)"), action: #selector(Toolbar.closeTapped)))
         items.append(button("square.and.arrow.down", tip: T("파일로 저장 (⌘S)", "Save to a file (⌘S)"), action: #selector(Toolbar.saveTapped)))
@@ -437,4 +441,6 @@ final class Toolbar: NSVisualEffectView {
     @objc private func closeTapped() { actions.close() }
     @objc private func saveTapped() { actions.save() }
     @objc private func copyOut() { actions.copy() }
+    @objc private func pinTapped() { actions.pin() }
+    @objc private func textTapped() { actions.text() }
 }

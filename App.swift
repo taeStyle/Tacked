@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private var settingsWindow: NSWindow?
     private var permissionWindow: NSWindow?
-    private let hud = HUD()
+    private let hud = HUD.shared
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Overlay.start(fullScreen: true) { _, _, _ in }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 Overlay.current?.demo(to: out)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Overlay.current?.cancel(); NSApp.terminate(nil) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { Overlay.current?.cancel(); NSApp.terminate(nil) }
             }
         }
         if CommandLine.arguments.contains("-press"), let a = CommandLine.arguments.last.flatMap(Action.init) { run(a) }
@@ -99,6 +99,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let p = NSMenuItem(title: T("화면 기록 허용하기…", "Allow Screen Recording…"), action: #selector(openPermission), keyEquivalent: "")
             p.target = self
             menu.addItem(p)
+        }
+        if !Pins.all.isEmpty {
+            let c = NSMenuItem(title: T("핀 모두 닫기", "Close All Pins") + " (\(Pins.all.count))", action: #selector(closePins), keyEquivalent: "")
+            c.target = self
+            menu.addItem(c)
+            menu.addItem(.separator())
         }
         let s = NSMenuItem(title: T("설정…", "Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         s.target = self
@@ -132,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .delayed:
             countdown(Output.delay) { Overlay.start { [weak self] img, scale, msg in self?.done(img, scale, msg) } }
         case .ocr:
-            hud.show(a.name + T(" · 4단계에서 만들어요", " · coming in step 4"))
+            Overlay.start(ocr: true) { [weak self] img, scale, msg in self?.done(img, scale, msg) }
         case .record:
             hud.show(a.name + T(" · 5단계에서 만들어요", " · coming in step 5"))
         }
@@ -152,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openPermission() { showPermission() }
+    @objc private func closePins() { Pins.closeAll() }
 
     func showPermission() {
         if permissionWindow == nil {
@@ -339,6 +346,7 @@ struct ShortcutRow: View {
 /// 화면 가운데 아래쪽에 1.5초 동안 짧은 글을 띄운다.
 @MainActor
 final class HUD {
+    static let shared = HUD()
     private var panel: NSPanel?
     private var hide: DispatchWorkItem?
 
