@@ -1,4 +1,4 @@
-// 오려두기 1단계: 메뉴 막대 앱, 설정 창, 전역 단축키, 화면 기록 권한 확인과 안내.
+// Tacked 1단계: 메뉴 막대 앱, 설정 창, 전역 단축키, 화면 기록 권한 확인과 안내.
 // 캡처·녹화 자체는 2단계부터. 지금은 단축키를 누르면 무엇이 눌렸는지만 잠깐 보여 준다.
 import AppKit
 import SwiftUI
@@ -14,7 +14,7 @@ import ServiceManagement
     }
 }
 
-let appName = T("오려두기", "Oryeodugi")
+let appName = "Tacked"
 
 // MARK: - 화면 기록 권한
 
@@ -22,7 +22,7 @@ enum ScreenPermission {
     /// 지금 화면을 기록할 수 있는지. 허용한 뒤에는 앱을 다시 켜야 true 가 된다.
     static var granted: Bool { CGPreflightScreenCaptureAccess() }
 
-    /// macOS 에 허용을 묻는다. 처음 한 번은 시스템 창이 뜨고, 목록에 오려두기가 올라간다.
+    /// macOS 에 허용을 묻는다. 처음 한 번은 시스템 창이 뜨고, 목록에 Tacked가 올라간다.
     static func request() { _ = CGRequestScreenCaptureAccess() }
 
     static func openSettings() {
@@ -66,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if !ScreenPermission.granted { showPermission() }
-        // 확인용: ORY_OUT=폴더 … -demo-edit → 화면 전체를 편집 화면으로 열고 주석을 달아 view.png, render.png 를 남긴다
+        // 확인용: TACKED_OUT=폴더 … -demo-edit → 화면 전체를 편집 화면으로 열고 주석을 달아 view.png, render.png 를 남긴다
         if CommandLine.arguments.contains("-demo-edit"), let out = Output.testFolder {
             Overlay.forceToolbar = true
             Overlay.start(fullScreen: true) { _, _, _ in }

@@ -40,7 +40,7 @@ enum Capture {
         (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
     }
 
-    /// 화면들을 한 장씩 찍는다. 오려두기의 창(안내 표시 등)은 빼고 찍는다.
+    /// 화면들을 한 장씩 찍는다. Tacked의 창(안내 표시 등)은 빼고 찍는다.
     static func freeze(_ screens: [NSScreen]) async throws -> [Frozen] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
@@ -113,8 +113,8 @@ enum ImageFormat: String, CaseIterable, Identifiable {
 
 @MainActor
 enum Output {
-    /// 개발할 때: ORY_OUT=폴더 를 주면 그 폴더에만 저장하고 클립보드는 건드리지 않는다.
-    static let testFolder = ProcessInfo.processInfo.environment["ORY_OUT"].map { URL(fileURLWithPath: $0) }
+    /// 개발할 때: TACKED_OUT=폴더 를 주면 그 폴더에만 저장하고 클립보드는 건드리지 않는다.
+    static let testFolder = ProcessInfo.processInfo.environment["TACKED_OUT"].map { URL(fileURLWithPath: $0) }
 
     /// 영역을 고른 뒤: 툴바를 띄우거나, 툴바 없이 바로 복사·저장.
     static var after: AfterCapture {
@@ -147,7 +147,7 @@ enum Output {
         let d = DateFormatter()
         d.locale = Locale(identifier: "en_US_POSIX")
         d.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return T("오려두기", "Oryeodugi") + " " + d.string(from: date) + "." + f.rawValue
+        return "Tacked" + " " + d.string(from: date) + "." + f.rawValue
     }
 
     /// 툴바 없이 바로 내보낼 때: 설정대로 복사·저장한다.
@@ -370,7 +370,7 @@ final class Overlay {
         ed.marks = [
             .rect(CGRect(x: w * 0.05, y: h * 0.1, width: w * 0.25, height: h * 0.25), markColors[0]),
             .arrow(CGPoint(x: w * 0.45, y: h * 0.6), CGPoint(x: w * 0.32, y: h * 0.38), markColors[0]),
-            .text("오려두기 테스트", CGPoint(x: w * 0.5, y: h * 0.62), markColors[3]),
+            .text("Tacked 테스트", CGPoint(x: w * 0.5, y: h * 0.62), markColors[3]),
             .mosaic(CGRect(x: w * 0.6, y: h * 0.1, width: w * 0.3, height: h * 0.2)),
             .number(1, CGPoint(x: w * 0.1, y: h * 0.8), markColors[0]),
             .number(2, CGPoint(x: w * 0.18, y: h * 0.8), markColors[0]),

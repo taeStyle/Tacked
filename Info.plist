@@ -5,18 +5,18 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>오려두기</string>
+	<string>Tacked</string>
 	<key>CFBundleExecutable</key>
-	<string>Oryeodugi</string>
+	<string>Tacked</string>
 	<key>CFBundleIdentifier</key>
-	<string>net.itchworks.oryeodugi</string>
+	<string>net.itchworks.tacked</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>en</string>
 		<string>ko</string>
 	</array>
 	<key>CFBundleName</key>
-	<string>Oryeodugi</string>
+	<string>Tacked</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

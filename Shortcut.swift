@@ -42,7 +42,7 @@ struct Shortcut: Codable, Equatable {
     }
 }
 
-/// 오려두기가 단축키로 하는 일. 기본값은 iShot 과 같은 ⌥A, ⌥W. 나머지는 설정에서 정한다.
+/// Tacked가 단축키로 하는 일. 기본값은 iShot 과 같은 ⌥A, ⌥W. 나머지는 설정에서 정한다.
 enum Action: String, CaseIterable, Identifiable {
     case capture, record, fullScreen, delayed, ocr
     var id: String { rawValue }
@@ -99,7 +99,7 @@ final class HotKeys {
         for (i, a) in Action.allCases.enumerated() {
             guard let s = a.shortcut else { continue }
             var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: OSType(0x4F52_5944), id: UInt32(i))  // 'ORYD'
+            let id = EventHotKeyID(signature: OSType(0x5441_434B), id: UInt32(i))  // 'TACK'
             let st = RegisterEventHotKey(s.keyCode, s.mods, id, GetApplicationEventTarget(), 0, &ref)
             if st == noErr, let ref { refs[a] = ref } else { failed.insert(a); print("hotkey \(a.rawValue) \(s.display) failed: \(st)") }
         }

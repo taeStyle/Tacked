@@ -1,5 +1,5 @@
 #!/bin/zsh
-# build/Oryeodugi.app 을 만든다.
+# build/Tacked.app 을 만든다.
 set -e
 cd "${0:A:h}"
 source ./sign.sh
