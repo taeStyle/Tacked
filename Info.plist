@@ -8,6 +8,8 @@
 	<string>Tacked</string>
 	<key>CFBundleExecutable</key>
 	<string>Tacked</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>net.itchworks.tacked</string>
 	<key>CFBundleLocalizations</key>
@@ -20,7 +22,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1</string>
+	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
@@ -31,6 +33,12 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>ITchworks</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://itchworks.net/appcast/tacked.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>dxkYRjxsW+pNEqg5Rd80WgDgp6BwhuZqtzyMOjLiABc=</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Records your voice with screen recordings when you turn the microphone on.</string>
 </dict>

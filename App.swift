@@ -131,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { HotKeys.shared.registerAll() }
         }
 
+        if Output.testFolder == nil { Updates.start() }   // 자동 업데이트(하루에 한 번 확인)
         if !ScreenPermission.granted { showPermission() }
         // 확인용: TACKED_OUT=폴더 … -demo-edit → 화면 전체를 편집 화면으로 열고 주석을 달아 view.png, render.png 를 남긴다
         if CommandLine.arguments.contains("-demo-edit"), let out = Output.testFolder {
@@ -139,6 +140,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 Overlay.current?.demo(to: out)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 6) { Overlay.current?.cancel(); NSApp.terminate(nil) }
+            }
+        }
+        // 사이트 스크린샷: TACKED_OUT=폴더 TACKED_DEMO_IMAGE=그림 … -demo-shot → 그림 위 한 영역을 골라 주석을 달고 view.png 를 남긴다
+        if CommandLine.arguments.contains("-demo-shot"), let out = Output.testFolder {
+            Overlay.forceToolbar = true
+            Overlay.start { _, _, _ in }
+            let sc = NSScreen.screens.first!
+            let ox = CGDisplayBounds(Capture.displayID(sc)).minX + (sc.frame.width - 1440) / 2
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                Overlay.current?.finishArea(CGRect(x: ox + 130, y: 120, width: 1000, height: 720))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    Overlay.current?.demo(to: out)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Overlay.current?.cancel(); NSApp.terminate(nil) }
+                }
             }
         }
         // 확인용: TACKED_OUT=폴더 … -demo-record → 마우스가 있는 화면 가운데 800×500 을 5초 녹화하고 끝낸다
@@ -206,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = NSMenuItem(title: T("설정…", "Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         s.target = self
         menu.addItem(s)
+        menu.addItem(Updates.menuItem())
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: T("\(appName) 종료", "Quit \(appName)"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }

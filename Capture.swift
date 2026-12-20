@@ -47,7 +47,24 @@ enum Capture {
     }
 
     /// 화면들을 한 장씩 찍는다. Tacked의 창(안내 표시 등)은 빼고 찍는다.
+    /// 사이트 스크린샷용: TACKED_DEMO_IMAGE=그림 이면 실제 화면 대신 그 그림을 위쪽 가운데에 깐 화면을 쓴다.
+    static var demoImage: CGImage? {
+        guard let p = ProcessInfo.processInfo.environment["TACKED_DEMO_IMAGE"] else { return nil }
+        return NSImage(contentsOfFile: p)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
     static func freeze(_ screens: [NSScreen]) async throws -> [Frozen] {
+        if let src = demoImage {
+            return screens.map { s in
+                let id = displayID(s)
+                let W = Int(s.frame.width * s.backingScaleFactor), H = Int(s.frame.height * s.backingScaleFactor)
+                let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                ctx.setFillColor(CGColor(srgbRed: 0.957, green: 0.941, blue: 0.91, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+                ctx.draw(src, in: CGRect(x: (W - src.width) / 2, y: H - src.height, width: src.width, height: src.height))
+                return Frozen(screen: s, displayID: id, bounds: CGDisplayBounds(id), image: ctx.makeImage()!)
+            }
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         var out: [Frozen] = []
@@ -273,7 +290,7 @@ final class Overlay {
         let wins = Capture.windows()
         Task { @MainActor in
             do {
-                let frozen = Output.freezeScreen && !record
+                let frozen = (Output.freezeScreen || Capture.demoImage != nil) && !record
                 let f = frozen ? try await Capture.freeze(NSScreen.screens) : Capture.live(NSScreen.screens)
                 let o = Overlay(frozen: f, windows: wins, onDone: onDone)
                 if record { o.loupeFilters = await Capture.filters() }
@@ -559,6 +576,18 @@ final class Overlay {
     func demo(to folder: URL) {
         guard let (v, ed, tb) = editing else { print("demo: not editing"); return }
         let w = ed.bounds.width, h = ed.bounds.height
+        if Capture.demoImage != nil {   // 사이트 스크린샷용 주석(글 페이지 위)
+            let ko = ProcessInfo.processInfo.environment["TACKED_DEMO_LANG"] != "en"
+            ed.marks = [
+                .highlight([CGPoint(x: 30, y: 120), CGPoint(x: 560, y: 120)], markColors[1]),
+                .mosaic(CGRect(x: 25, y: ko ? 162 : 218, width: ko ? 420 : 500, height: 36)),
+                .rect(CGRect(x: 22, y: ko ? 497 : 553, width: 720, height: 56), markColors[0]),
+                .arrow(CGPoint(x: 900, y: ko ? 400 : 456), CGPoint(x: 752, y: ko ? 505 : 561), markColors[0]),
+                .text(ko ? "이거면 돼요" : "Use this one", CGPoint(x: 800, y: ko ? 350 : 406), markColors[0]),
+                .number(1, CGPoint(x: ko ? 700 : 770, y: ko ? 475 : 531), markColors[3]),
+                .number(2, CGPoint(x: ko ? 700 : 770, y: ko ? 623 : 678), markColors[3]),
+            ]
+        } else {
         ed.marks = [
             .rect(CGRect(x: w * 0.05, y: h * 0.1, width: w * 0.25, height: h * 0.25), markColors[0]),
             .arrow(CGPoint(x: w * 0.45, y: h * 0.6), CGPoint(x: w * 0.32, y: h * 0.38), markColors[0]),
@@ -568,6 +597,7 @@ final class Overlay {
             .number(2, CGPoint(x: w * 0.18, y: h * 0.8), markColors[0]),
             .highlight([CGPoint(x: w * 0.4, y: h * 0.85), CGPoint(x: w * 0.8, y: h * 0.85)], markColors[1]),
         ]
+        }
         tb.refresh()
         v.display()
         let out = ed.result()
