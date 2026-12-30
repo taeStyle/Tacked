@@ -9,7 +9,7 @@ A macOS menu bar app for screenshots and screen recordings. Pick an area, mark i
 ## Features
 
 - **Capture (⌥A):** drag an area, click a window, press Space for the whole screen or D for the last area. The screen keeps moving while you pick, so videos don't freeze.
-- **Mark up:** box, arrow, text, mosaic, numbers and highlighter in five colors, with undo. Then copy (Enter), save (⌘S), pin (P) or pull out the text (T).
+- **Mark up:** box, arrow, text, mosaic, numbers and highlighter in five colors, with undo. The area is copied to the clipboard as soon as you pick it. After marking it up, save it to a file and copy it (⌘S), just copy it (Enter), pin (P) or pull out the text (T).
 - **Pins:** keep a capture floating on top of other windows. Drag it, zoom with scroll or pinch, change its opacity, double-click to close.
 - **Text from images:** reads Korean and English on your Mac with Apple's Vision and copies it.
 - **Record (⌥W):** record an area to MP4 with system sound and, if you want, the microphone. A magnifier helps you pick the exact edge. Pause and resume from the small control under the area or from the menu bar; the pieces are joined into one file.

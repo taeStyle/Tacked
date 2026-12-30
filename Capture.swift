@@ -181,6 +181,11 @@ enum Output {
         get { UserDefaults.standard.object(forKey: "freeze") as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: "freeze") }
     }
+    /// 편집을 시작할 때 뜨는 저장 안내를 "앞으로 보지 않기"로 껐는지.
+    static var hideEditNotice: Bool {
+        get { UserDefaults.standard.object(forKey: "hideEditNotice") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "hideEditNotice") }
+    }
     /// 기본은 데스크탑(macOS 기본 캡처와 같은 곳).
     static var folder: URL {
         get { testFolder ?? UserDefaults.standard.url(forKey: "folder") ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0] }
@@ -267,6 +272,8 @@ final class Overlay {
     private var busy = false
     /// 편집 중이면: 그 화면의 고르는 창, 편집 영역, 툴바
     private var editing: (view: OverlayView, editor: EditorView, toolbar: Toolbar)?
+    /// 첫 편집 때 띄운 저장 안내
+    private var notice: EditNotice?
     var isEditing: Bool { editing != nil || recordUI != nil }
     /// 녹화(⌥W)로 열었으면: 영역을 고른 뒤 녹화 막대를 띄운다.
     var recordMode = false
@@ -360,7 +367,7 @@ final class Overlay {
     /// 창을 모두 닫고 결과를 넘긴다.
     func finish(_ img: CGImage?, scale: CGFloat, _ msg: String? = nil) {
         if cursorPushed { NSCursor.pop(); cursorPushed = false }
-        editing = nil; recordUI = nil
+        editing = nil; recordUI = nil; notice = nil
         loupeTimer?.invalidate(); loupeTimer = nil
         HotKeys.shared.releaseEscape()
         for p in panels { p.orderOut(nil) }
@@ -371,8 +378,9 @@ final class Overlay {
 
     func cancel() { finish(nil, scale: 1) }
 
-    /// Esc: 글자를 입력하던 중이면 그 글자만 지우고, 아니면 취소한다.
+    /// Esc: 안내가 떠 있으면 안내만 닫고, 글자를 입력하던 중이면 그 글자만 지우고, 아니면 취소한다.
     func escape() {
+        if notice != nil { closeNotice(); return }
         if let e = editing?.editor, e.isEditingText { e.undo() } else { cancel() }
     }
 
@@ -443,6 +451,7 @@ final class Overlay {
                           pin: { [weak self] in self?.pinOut() },
                           text: { [weak self] in self?.textOut() })
         editor.onChange = { [weak toolbar] in toolbar?.refresh() }
+        editor.onFirstEdit = { [weak self] proceed in self?.showNotice(then: proceed) }
         v.addSubview(editor)
         v.addSubview(toolbar)
         toolbar.setFrameOrigin(Overlay.toolbarOrigin(toolbar.frame.size, for: editor.frame, in: v.bounds))
@@ -451,6 +460,42 @@ final class Overlay {
         v.window?.makeKey()
         v.window?.makeFirstResponder(v)
         v.window?.invalidateCursorRects(for: editor)
+        // 툴바를 먼저 화면에 보인 다음, 고른 그림을 바로 붙여넣을 수 있게 복사해 둔다(큰 그림은 PNG 로 만드는 데 시간이 걸린다)
+        v.window?.displayIfNeeded()
+        CATransaction.flush()
+        Output.deliver(img, scale: scale, copy: true, save: false)
+    }
+
+    /// 첫 편집 전에: 편집한 뒤에는 저장해야 한다고 알린다. 확인하면 proceed 로 편집을 이어 간다.
+    private func showNotice(then proceed: @escaping () -> Void) {
+        guard let (v, _, tb) = editing, notice == nil else { return }
+        let n = EditNotice(frame: v.bounds) { [weak self] hide in
+            if hide { Output.hideEditNotice = true }
+            self?.closeNotice()
+            proceed()
+        }
+        n.card.setFrameOrigin(Overlay.noticeOrigin(n.card.frame.size, toolbar: tb.frame, in: v.bounds))
+        v.addSubview(n)
+        notice = n
+        v.window?.invalidateCursorRects(for: n)
+    }
+
+    private func closeNotice() {
+        guard let n = notice else { return }
+        notice = nil
+        n.removeFromSuperview()
+        if let (v, e, _) = editing {
+            v.window?.makeFirstResponder(v)
+            v.window?.invalidateCursorRects(for: e)
+        }
+    }
+
+    /// 안내 자리: 툴바 바로 아래. 자리가 없으면 위. 툴바의 저장 버튼을 가리지 않는다.
+    static func noticeOrigin(_ s: CGSize, toolbar t: CGRect, in b: CGRect) -> CGPoint {
+        var y = t.maxY + 8
+        if y + s.height > b.maxY - 4 { y = t.minY - s.height - 8 }
+        let x = min(max(t.maxX - s.width, b.minX + 4), b.maxX - s.width - 4)
+        return CGPoint(x: x, y: y)
     }
 
     /// 툴바 자리: 영역 아래 오른쪽 끝. 자리가 없으면 위, 그것도 없으면 영역 안쪽 아래.
@@ -462,11 +507,11 @@ final class Overlay {
         return CGPoint(x: x, y: y)
     }
 
-    /// 편집한 그림을 복사하거나 저장하고 닫는다.
+    /// 편집한 그림을 복사하고 닫는다. 저장이면 파일로도 남긴다(클립보드에 편집 전 그림이 남지 않게).
     func export(copy: Bool) {
         guard let e = editing?.editor else { return }
         let img = e.result()
-        finish(nil, scale: 1, Output.deliver(img, scale: e.scale, copy: copy, save: !copy))
+        finish(nil, scale: 1, Output.deliver(img, scale: e.scale, copy: true, save: !copy))
     }
 
     /// 편집한 그림을 찍은 자리에 띄워 둔다.
@@ -542,6 +587,14 @@ final class Overlay {
             }
             return true
         }
+        if let n = notice {   // 안내가 떠 있으면 Enter 는 확인, Esc 는 닫기, 나머지는 막는다
+            switch e.keyCode {
+            case 53: closeNotice()
+            case 36, 76: n.confirm()
+            default: break
+            }
+            return true
+        }
         guard let ed = editing?.editor else { return false }
         let cmd = e.modifierFlags.contains(.command)
         let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -569,6 +622,52 @@ final class Overlay {
             try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("loupe.png"))
         }
         print("demo: loupe \(v.loupe != nil)"); fflush(stdout)
+    }
+
+    /// 확인용(-demo-notice): 번호 도구로 영역을 눌러 안내를 띄우고, 안내의 동작을 차례로 확인한다.
+    func demoNotice(to folder: URL) {
+        guard let (v, ed, tb) = editing, let w = v.window else { print("demo: not editing"); return }
+        let saved = UserDefaults.standard.object(forKey: "hideEditNotice")
+        defer { UserDefaults.standard.set(saved, forKey: "hideEditNotice"); fflush(stdout) }
+        Output.hideEditNotice = false
+        let p = CGPoint(x: ed.bounds.width * 0.3, y: ed.bounds.height * 0.3)
+        func click() {
+            ed.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: ed.convert(p, to: nil), modifierFlags: [], timestamp: 0,
+                                                  windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        func check(_ s: String, _ ok: Bool) { print("demo: \(ok ? "ok" : "FAIL") \(s)") }
+        ed.tool = .number
+        check("picking a tool shows nothing", notice == nil)
+        click()
+        check("first click shows the notice, no mark", notice != nil && ed.marks.isEmpty)
+        guard let n = notice else { return }
+        check("notice is on screen and clear of the toolbar", !n.card.frame.intersects(tb.frame) && v.bounds.contains(n.card.frame))
+        v.display()
+        let area = n.card.frame.union(tb.frame).insetBy(dx: -20, dy: -20).intersection(v.bounds)
+        if let rep = v.bitmapImageRepForCachingDisplay(in: area) {
+            v.cacheDisplay(in: area, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("notice.png"))
+        }
+        escape()
+        check("Esc closes only the notice", notice == nil && editing != nil && ed.marks.isEmpty)
+        click(); notice?.confirm()
+        var placed = false
+        if case .number(1, let q, _)? = ed.marks.first { placed = hypot(q.x - p.x, q.y - p.y) < 1 }
+        check("confirm places the number where clicked", placed && notice == nil && !Output.hideEditNotice)
+        click()
+        check("second click goes straight through", notice == nil && ed.marks.count == 2)
+        reselect(); finishAgain(ed, in: v)
+        guard let e2 = editing?.editor else { return }
+        e2.tool = .text
+        e2.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: e2.convert(p, to: nil), modifierFlags: [], timestamp: 0,
+                                              windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        check("a new capture asks again", notice != nil)
+        notice?.checkbox.state = .on
+        notice?.confirm()
+        check("text field opens, choice remembered", e2.isEditingText && Output.hideEditNotice)
+    }
+    private func finishAgain(_ ed: EditorView, in v: OverlayView) {
+        present(ed.base, scale: ed.scale, rect: ed.frame.offsetBy(dx: v.frozen.bounds.minX, dy: v.frozen.bounds.minY))
     }
 
     /// 확인용(-demo-edit): 편집 화면에 주석을 하나씩 달고 화면과 결과 그림을 파일로 남긴다.

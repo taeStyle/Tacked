@@ -142,6 +142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 6) { Overlay.current?.cancel(); NSApp.terminate(nil) }
             }
         }
+        // 확인용: TACKED_OUT=폴더 … -demo-notice → 저장 안내의 동작을 확인하고 notice.png 를 남긴다
+        if CommandLine.arguments.contains("-demo-notice"), let out = Output.testFolder {
+            Overlay.forceToolbar = true
+            Overlay.start(fullScreen: true) { _, _, _ in }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                Overlay.current?.demoNotice(to: out)
+                Overlay.current?.cancel(); NSApp.terminate(nil)
+            }
+        }
         // 사이트 스크린샷: TACKED_OUT=폴더 TACKED_DEMO_IMAGE=그림 … -demo-shot → 그림 위 한 영역을 골라 주석을 달고 view.png 를 남긴다
         if CommandLine.arguments.contains("-demo-shot"), let out = Output.testFolder {
             Overlay.forceToolbar = true
@@ -520,8 +529,8 @@ struct CaptureSettings: View {
                         : T("영상도 계속 움직이고, 손을 뗀 순간의 화면을 찍어요.", "Videos keep playing; captures the moment you let go."))
                 .font(.caption).foregroundStyle(.secondary)
             if after == .toolbar {
-                Text(T("툴바에서 Enter 로 복사, ⌘S 로 저장해요. 주석은 숫자 키 1–6 으로 골라요.",
-                       "In the toolbar, Enter copies and ⌘S saves. Pick annotation tools with keys 1–6."))
+                Text(T("고른 영역은 바로 복사돼요. 편집한 뒤에는 ⌘S 로 저장하고 복사하거나, Enter 로 복사만 해요. 주석은 숫자 키 1–6 으로 골라요.",
+                       "The area is copied right away. After editing, ⌘S saves and copies, Enter only copies. Pick annotation tools with keys 1–6."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             do {

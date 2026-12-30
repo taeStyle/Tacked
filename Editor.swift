@@ -1,5 +1,5 @@
 // 3단계: 영역을 고른 뒤 뜨는 편집 화면과 미니 툴바.
-// 고른 그림 위에 주석을 달고, Enter 로 복사하거나 ⌘S 로 저장한다.
+// 고른 그림 위에 주석을 달고, Enter 로 복사하거나 ⌘S 로 저장(복사도 함께)한다.
 // 화면에 그리는 코드와 결과 그림을 만드는 코드가 같은 함수(Marks.draw)를 써서 보이는 그대로 나온다.
 import AppKit
 import CoreImage
@@ -172,6 +172,9 @@ final class EditorView: NSView, NSTextFieldDelegate {
     var tool: Tool = .rect { didSet { commitText(); window?.invalidateCursorRects(for: self); onChange?() } }
     var color: NSColor = markColors[0] { didSet { onChange?() } }
     var onChange: (() -> Void)?
+    /// 이 캡처에서 처음 편집하려 할 때 부른다. 받은 함수를 부르면 편집을 이어 간다.
+    var onFirstEdit: ((@escaping () -> Void) -> Void)?
+    private var noticed = false
     private var draft: Mark?
     private var startPoint: CGPoint?
     private var field: NSTextField?
@@ -211,14 +214,29 @@ final class EditorView: NSView, NSTextFieldDelegate {
         let hadField = field != nil
         commitText()
         let p = point(e)
+        if !noticed, !Output.hideEditNotice, let ask = onFirstEdit {
+            // 확인하면 번호와 글자는 누른 자리에 바로 넣는다. 끌어서 그리는 도구는 다시 끌면 된다
+            ask { [weak self] in
+                self?.noticed = true
+                self?.place(at: p)
+            }
+            return
+        }
         switch tool {
-        case .text:
-            if !hadField { beginText(at: p) }
-        case .number:
-            marks.append(.number(nextNumber, p, color))
+        case .text where hadField: break
+        case .text, .number: place(at: p)
         default:
             startPoint = p
             draft = make(p, p)
+        }
+    }
+
+    /// 한 번 눌러서 넣는 주석(번호, 글자).
+    private func place(at p: CGPoint) {
+        switch tool {
+        case .text: beginText(at: p)
+        case .number: marks.append(.number(nextNumber, p, color))
+        default: break
         }
     }
 
@@ -365,7 +383,7 @@ final class Toolbar: NSVisualEffectView {
         items.append(button("text.viewfinder", tip: T("텍스트 추출 (T)", "Extract text (T)"), action: #selector(textTapped)))
         items.append(gap())
         items.append(button("xmark", tip: T("닫기 (Esc)", "Close (Esc)"), action: #selector(Toolbar.closeTapped)))
-        items.append(button("square.and.arrow.down", tip: T("파일로 저장 (⌘S)", "Save to a file (⌘S)"), action: #selector(Toolbar.saveTapped)))
+        items.append(button("square.and.arrow.down", tip: T("파일로 저장하고 복사 (⌘S)", "Save to a file and copy (⌘S)"), action: #selector(Toolbar.saveTapped)))
         let copy = button("doc.on.doc.fill", tip: T("클립보드에 복사 (Enter)", "Copy to clipboard (Enter)"), action: #selector(copyOut))
         copy.contentTintColor = NSColor(red: 1, green: 0.62, blue: 0.25, alpha: 1)
         items.append(copy)
@@ -443,4 +461,69 @@ final class Toolbar: NSVisualEffectView {
     @objc private func copyOut() { actions.copy() }
     @objc private func pinTapped() { actions.pin() }
     @objc private func textTapped() { actions.text() }
+}
+
+// MARK: - 저장 안내
+
+/// 처음 편집할 때 뜨는 안내. 화면 전체를 덮어 뒤쪽 클릭을 막고, 카드만 보인다.
+final class EditNotice: NSView {
+    let card = NSVisualEffectView()
+    let checkbox = NSButton(checkboxWithTitle: T("앞으로 보지 않기", "Don't show this again"), target: nil, action: nil)
+    private let onConfirm: (Bool) -> Void
+
+    /// onConfirm 에는 "앞으로 보지 않기"를 골랐는지를 넘긴다.
+    init(frame: CGRect, onConfirm: @escaping (Bool) -> Void) {
+        self.onConfirm = onConfirm
+        super.init(frame: frame)
+        card.material = .hudWindow
+        card.blendingMode = .behindWindow
+        card.state = .active
+        card.appearance = NSAppearance(named: .darkAqua)
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 11
+        card.layer?.masksToBounds = true
+
+        let title = NSTextField(labelWithString: T("편집한 뒤에는 저장 버튼을 눌러 주세요", "Press Save when you finish editing"))
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        let body = NSTextField(wrappingLabelWithString: T(
+            "지금 클립보드에는 편집 전 그림이 있어요. 메뉴의 저장(⌘S)을 누르면 편집한 그림이 파일로 저장되고 클립보드에도 복사돼요.",
+            "The clipboard has the picture without your edits. Save (⌘S) in the toolbar saves the edited picture to a file and copies it too."))
+        body.font = .systemFont(ofSize: 12.5)
+        body.textColor = .secondaryLabelColor
+        body.isSelectable = false
+        body.preferredMaxLayoutWidth = 320
+        let ok = NSButton(title: T("확인", "OK"), target: self, action: #selector(confirm))
+        ok.bezelStyle = .rounded
+        ok.keyEquivalent = "\r"
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [checkbox, spacer, ok])
+        let stack = NSStackView(views: [title, body, row])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(14, after: body)
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 14, right: 18)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            body.widthAnchor.constraint(equalToConstant: 320), row.widthAnchor.constraint(equalToConstant: 320),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor), stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: card.topAnchor), stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        ])
+        card.setFrameSize(stack.fittingSize)
+        addSubview(card)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    // 뒤쪽(고르는 화면)으로 넘기지 않는다
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+
+    @objc func confirm() { onConfirm(checkbox.state == .on) }
 }
